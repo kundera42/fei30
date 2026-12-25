@@ -5,7 +5,7 @@
 
 #define OUTER_RADIUS 85
 #define OUTER_RUN    4     // times 0.2 ms: stays under the 1 ms limit for full deflection
-#define TEXT_PITCH   12
+#define TEXT_PITCH   11
 
 static void put_raw(frame_t *f, uint8_t code, int x, int y)
 {
@@ -121,40 +121,50 @@ static void clock_face(const scene_in_t *in, frame_t *f)
     put(f, TUBE_CENTRE, 0, 0);
 }
 
-// Large digits built from line characters of the display. 0x0a and 0x20 are empty.
-static const uint8_t digits[10][6][3] = {
-    {{0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x9d}, {0x9c, 0x0a, 0x9d}, {0x9c, 0x0a, 0x9d}, {0x9c, 0x0a, 0x9d}, {0xa9, 0x9a, 0xaa}},
-    {{0x20, 0xd9, 0x20}, {0x9a, 0x95, 0x20}, {0x20, 0x95, 0x20}, {0x20, 0x95, 0x20}, {0x20, 0x95, 0x20}, {0x20, 0x9a, 0x20}},
-    {{0xaa, 0x9b, 0xa9}, {0x20, 0x0a, 0x9d}, {0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x20}, {0x9c, 0x0a, 0x20}, {0xa0, 0xa1, 0xa2}},
-    {{0xaa, 0x9b, 0xa9}, {0x20, 0x0a, 0x9d}, {0xaa, 0x9b, 0xa9}, {0x20, 0x0a, 0x9d}, {0x20, 0x0a, 0x9d}, {0xa0, 0xa1, 0xa2}},
-    {{0x20, 0x20, 0x20}, {0x9c, 0x0a, 0x9d}, {0xaa, 0x9b, 0xa9}, {0x20, 0x0a, 0x9d}, {0x20, 0x0a, 0x9d}, {0x20, 0x20, 0x20}},
-    {{0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x0a}, {0x9c, 0x96, 0x0a}, {0x0a, 0x0a, 0x9d}, {0x0a, 0x0a, 0x9d}, {0xa9, 0x9a, 0xaa}},
-    {{0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x20}, {0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x9d}, {0x9c, 0x0a, 0x9d}, {0xa0, 0xa1, 0xa2}},
-    {{0xaa, 0x9b, 0xa9}, {0x20, 0x0a, 0x9d}, {0x20, 0x0a, 0x9d}, {0x20, 0x0a, 0x9d}, {0x20, 0x0a, 0x9d}, {0x20, 0x20, 0x20}},
-    {{0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x9d}, {0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x9d}, {0x9c, 0x0a, 0x9d}, {0xa0, 0xa1, 0xa2}},
-    {{0xaa, 0x9b, 0xa9}, {0x9c, 0x0a, 0x9d}, {0x9c, 0x96, 0x9d}, {0x0a, 0x0a, 0x9d}, {0x0a, 0x0a, 0x9d}, {0xa9, 0x9a, 0xaa}},
+// Large digits from the block characters of the display: 0x9a to 0x9d fill one half of a character,
+// 0xa5 to 0xa8 a quarter, 0xa9 and 0xaa two opposite quarters. 0 is empty.
+#define BLOCK_W 10
+#define BLOCK_H 14
+static const uint8_t digits[10][5][3] = {
+    {{0xaa, 0x9b, 0xa9}, {0x9c, 0, 0x9d}, {0x9c, 0, 0x9d}, {0x9c, 0, 0x9d}, {0xa9, 0x9a, 0xaa}},
+    {{0, 0x9d, 0}, {0, 0x9d, 0}, {0, 0x9d, 0}, {0, 0x9d, 0}, {0xa5, 0x9a, 0x9a}},
+    {{0xaa, 0x9b, 0xa9}, {0, 0, 0x9d}, {0xaa, 0x9b, 0xa8}, {0x9c, 0, 0}, {0xa9, 0x9a, 0x9a}},
+    {{0xaa, 0x9b, 0xa9}, {0, 0, 0x9d}, {0xa6, 0x9b, 0xa9}, {0, 0, 0x9d}, {0xa9, 0x9a, 0xaa}},
+    {{0x9c, 0, 0x9d}, {0x9c, 0, 0x9d}, {0xa6, 0x9b, 0xa9}, {0, 0, 0x9d}, {0, 0, 0x9d}},
+    {{0xaa, 0x9b, 0x9b}, {0x9c, 0, 0}, {0xa6, 0x9b, 0xa9}, {0, 0, 0x9d}, {0xa9, 0x9a, 0xaa}},
+    {{0xaa, 0x9b, 0xa9}, {0x9c, 0, 0}, {0xaa, 0x9b, 0xa9}, {0x9c, 0, 0x9d}, {0xa9, 0x9a, 0xaa}},
+    {{0x9b, 0x9b, 0xa9}, {0, 0, 0x9d}, {0, 0, 0x9d}, {0, 0, 0x9d}, {0, 0, 0x9d}},
+    {{0xaa, 0x9b, 0xa9}, {0x9c, 0, 0x9d}, {0xaa, 0x9b, 0xa9}, {0x9c, 0, 0x9d}, {0xa9, 0x9a, 0xaa}},
+    {{0xaa, 0x9b, 0xa9}, {0x9c, 0, 0x9d}, {0xa6, 0x9b, 0xa9}, {0, 0, 0x9d}, {0xa9, 0x9a, 0xaa}},
 };
 
 static void digital(const scene_in_t *in, frame_t *f)
 {
-    static const int8_t left[4] = {-80, -40, 27, 67};
+    static const int8_t centre[4] = {-65, -28, 28, 65};
     if (!in->time_ok) {
         text_centre(f, "WAITING", 8);
         text_centre(f, "FOR TIME", -8);
         return;
     }
     const uint8_t d[4] = {in->hour / 10, in->hour % 10, in->minute / 10, in->minute % 10};
-    for (int row = 0; row < 6; row++) {
+    for (int row = 0; row < 5; row++) {
         for (int k = 0; k < 4; k++) {
             for (int col = 0; col < 3; col++) {
                 uint8_t c = digits[d[k]][row][col];
-                if (c != 0x20 && c != 0x0a) put(f, c, left[k] + col * 10, 30 - row * 10);
+                if (c) put(f, c, centre[k] + (col - 1) * BLOCK_W, (2 - row) * BLOCK_H);
             }
         }
     }
+    // The ends of the 1 have three quarters filled. No single character has that, so these get two.
+    for (int k = 0; k < 4; k++) {
+        if (d[k] == 1) {
+            put(f, 0xa7, centre[k], 2 * BLOCK_H);
+            put(f, 0x9d, centre[k], -2 * BLOCK_H);
+        }
+    }
     if (in->second % 2 == 0) {
-        put(f, 0xec, 5, 20);
-        put(f, 0xee, 5, -10);
+        put(f, 0xac, 0, 12);         // blocks of the same thickness as the digits
+        put(f, 0xac, 0, -12);
     }
 }
 
@@ -225,8 +235,8 @@ static void own_text(const scene_in_t *in, frame_t *f)
 
 // ---- Planes ------------------------------------------------------------------------------------
 
-#define RADAR_Y  24      // centre of the radar; the details are below it
-#define RADAR_R  78
+#define RADAR_Y  26      // centre of the radar; the details are below it
+#define RADAR_R  70
 #define SELECT_MS 6000u  // details of each plane in turn
 
 int scene_selected(const scene_in_t *in)
@@ -243,11 +253,11 @@ static void planes(const scene_in_t *in, frame_t *f)
     ring(f, RADAR_Y, RADAR_R, 15);
     ring(f, RADAR_Y, RADAR_R / 2, 30);
     put(f, '+', 0, RADAR_Y);
-    put(f, 'N', 0, RADAR_Y + RADAR_R + 12);
+    put(f, 'N', 0, RADAR_Y + RADAR_R + 11);
     hand(f, RADAR_Y, (int)(in->ms / 10 % 400 * 9 / 10), 13, RADAR_R - 13, 13);   // one turn in 4 s
 
     if (in->planes_state != PLANES_OK) {
-        text_centre(f, in->planes_state == PLANES_LOST ? "NO RECEIVER" : "WAITING", -82);
+        text_centre(f, in->planes_state == PLANES_LOST ? "NO RECEIVER" : "WAITING", -77);
         return;
     }
 
@@ -277,18 +287,18 @@ static void planes(const scene_in_t *in, frame_t *f)
     }
 
     if (sel < 0) {
-        text_centre(f, "NO PLANES", -82);
+        text_centre(f, "NO PLANES", -77);
         return;
     }
     const plane_t *a = &in->planes[sel];
     p = add_text(s, a->call[0] ? a->call : "NO CALLSIGN");
     if (a->type[0] && a->call[0]) add_text(add_text(p, " "), a->type);
-    text_centre(f, s, -70);
-    text_centre(f, a->airline, -86);
+    text_centre(f, s, -60);
+    text_centre(f, a->airline, -77);
     p = add_num(s, (a->dist + 5) / 10, 1);
     p = add_text(p, "NM ");
     add_num(p, a->bearing, 3);
-    text_centre(f, s, -102);
+    text_centre(f, s, -94);
 }
 
 void scene_render(const scene_in_t *in, frame_t *f)

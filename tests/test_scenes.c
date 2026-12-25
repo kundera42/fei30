@@ -15,6 +15,8 @@ static void limits(void)
         int x = f.g[i].x, y = f.g[i].y;
         run = x * x + y * y > 85 * 85 ? run + 1 : 0;
         CHECK(run <= 4);             // 4 times about 0.2 ms at full deflection
+        int w = abs(x) + 4, h = abs(y) + 6;
+        CHECK(w * w + h * h <= 115 * 115);   // on the glass, which has a radius of about 121
     }
 }
 
@@ -73,6 +75,12 @@ int main(void)
     for (int i = 0; i < f.n; i++) right |= f.g[i].code == TUBE_DOT && f.g[i].x == 50 && abs(f.g[i].y) <= 1;
     CHECK(right);
 
+    // 08:08 is made of block characters only: 4 digits of 13 or 12 parts and the colon
+    in.scene = SCENE_DIGITAL; in.hour = 8; in.minute = 8;
+    scene_render(&in, &f);
+    CHECK(f.n == 2 * 12 + 2 * 13 + 2);
+    for (int i = 0; i < f.n; i++) CHECK(f.g[i].code == TUBE_BLANK || (f.g[i].code >= 0x9a && f.g[i].code <= 0xac));
+
     in.scene = SCENE_WEATHER;
     scene_render(&in, &f);
     CHECK(shows("-12.3C") && shows("1029.6hPa"));
@@ -86,14 +94,14 @@ int main(void)
     CHECK(shows("KLM1684B738") && shows("10NM090"));
     int x = 0, y = 0;
     for (int i = 0; i < f.n; i++) if (f.g[i].code == '*') { x = f.g[i].x; y = f.g[i].y; }
-    CHECK(x == 39 && y == 24);
+    CHECK(x == 35 && y == 26);
 
-    // 600 knots to the north for 9 s is 1.5 NM, or 6 units
+    // 600 knots to the north for 9 s is 1.5 NM, or 5 units
     in.planes[0].speed = 600;
     in.ms += 9000;
     scene_render(&in, &f);
     for (int i = 0; i < f.n; i++) if (f.g[i].code == '*') y = f.g[i].y;
-    CHECK(y == 29 || y == 30);
+    CHECK(y == 31);
 
     in.nplanes = 0;
     scene_render(&in, &f);

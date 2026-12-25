@@ -224,6 +224,11 @@ based on `BMP180_SEA_LEVEL_PA` (101325 Pa). I2C address 0x77.
 **Display** (`spi_bitbang_master.h`): `bitbang_character(ch, y, x)` sends preamble, sync byte 0x02,
 character, Y, X and postamble on PA10/PA11. Coordinates are signed 8-bit with (0,0) at the centre.
 
+The character set is in the reference PDF of the FE130 (`docs/reference/`), and `web/index.html` holds a copy. Codes
+0x20 to 0x7A are mostly ASCII, 0x90 to 0xAF are blocks and bars, and 0xE0 to 0xEF include card suits. Measured from
+videos of the test screen: one dot is about 1.2 units wide and 1.8 high, so a character is about 10 x 14 units. A
+position is the dot in column 3, row 3. The glass has a radius of about 121 units.
+
 **ESP-01 link**: the ESP-01 sends a JSON time line every 10 s by default. The protocol and commands are in
 `docs/esp01-protocol.md`.
 

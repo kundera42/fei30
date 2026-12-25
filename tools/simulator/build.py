@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 INTRO = ('<p id="simulated">Simulator. The planes and measurements are invented. The picture comes from the firmware\'s '
-         'own code, but the shapes of the characters are an approximation of the real tube.</p>')
+         'own code, drawn with the character shapes from the memory chip in the display.</p>')
 
 
 def firmware():
