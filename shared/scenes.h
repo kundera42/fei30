@@ -18,7 +18,7 @@ extern "C" {
 #define TUBE_DOT    0xD5
 #define TUBE_CENTRE 0xE2
 
-typedef struct { uint8_t code; int8_t x, y; } glyph_t;   // y is positive upwards
+typedef struct { uint8_t code; int8_t x, y; } glyph_t;   // top right corner; y is positive upwards
 
 typedef struct {
     uint16_t n;

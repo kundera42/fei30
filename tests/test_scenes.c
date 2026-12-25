@@ -15,8 +15,9 @@ static void limits(void)
         int x = f.g[i].x, y = f.g[i].y;
         run = x * x + y * y > 85 * 85 ? run + 1 : 0;
         CHECK(run <= 4);             // 4 times about 0.2 ms at full deflection
-        int w = abs(x) + 4, h = abs(y) + 6;
-        CHECK(w * w + h * h <= 115 * 115);   // on the glass, which has a radius of about 121
+        // The position is the top right corner of a character of about 9 by 13
+        int w = abs(x - 5) + 5, h = abs(y - 5) + 7;
+        CHECK(f.g[i].code == TUBE_BLANK || w * w + h * h <= 115 * 115);   // on the glass, which has a radius of about 125
     }
 }
 
@@ -72,7 +73,7 @@ int main(void)
     in.scene = SCENE_CLOCK; in.hour = 15; in.minute = 0; in.second = 0;
     scene_render(&in, &f);
     bool right = false;
-    for (int i = 0; i < f.n; i++) right |= f.g[i].code == TUBE_DOT && f.g[i].x == 50 && abs(f.g[i].y) <= 1;
+    for (int i = 0; i < f.n; i++) right |= f.g[i].code == TUBE_DOT && f.g[i].x == 50 + 5 && abs(f.g[i].y - 5) <= 1;
     CHECK(right);
 
     // 08:08 is made of block characters only: 4 digits of 13 or 12 parts and the colon
@@ -94,14 +95,14 @@ int main(void)
     CHECK(shows("KLM1684B738") && shows("10NM090"));
     int x = 0, y = 0;
     for (int i = 0; i < f.n; i++) if (f.g[i].code == '*') { x = f.g[i].x; y = f.g[i].y; }
-    CHECK(x == 35 && y == 26);
+    CHECK(x == 35 + 5 && y == 26 + 5);
 
     // 600 knots to the north for 9 s is 1.5 NM, or 5 units
     in.planes[0].speed = 600;
     in.ms += 9000;
     scene_render(&in, &f);
     for (int i = 0; i < f.n; i++) if (f.g[i].code == '*') y = f.g[i].y;
-    CHECK(y == 31);
+    CHECK(y == 31 + 5);
 
     in.nplanes = 0;
     scene_render(&in, &f);

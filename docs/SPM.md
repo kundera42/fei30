@@ -226,8 +226,9 @@ character, Y, X and postamble on PA10/PA11. Coordinates are signed 8-bit with (0
 
 The character set is in the reference PDF of the FE130 (`docs/reference/`), and `web/index.html` holds a copy. Codes
 0x20 to 0x7A are mostly ASCII, 0x90 to 0xAF are blocks and bars, and 0xE0 to 0xEF include card suits. Measured from
-videos of the test screen: one dot is about 1.2 units wide and 1.8 high, so a character is about 10 x 14 units. A
-position is the dot in column 3, row 3. The glass has a radius of about 121 units.
+videos and photos of the test screen: one dot is about 1.2 units wide and 1.8 high, so a character is about 10 x 14
+units. The position of a character is its top right corner: the beam starts there, writes eight lines in a zigzag and
+returns to (0,0). `put()` in `shared/scenes.c` corrects for this. The glass has a radius of about 125 units.
 
 **ESP-01 link**: the ESP-01 sends a JSON time line every 10 s by default. The protocol and commands are in
 `docs/esp01-protocol.md`.

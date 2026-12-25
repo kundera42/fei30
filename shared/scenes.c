@@ -6,6 +6,9 @@
 #define OUTER_RADIUS 85
 #define OUTER_RUN    4     // times 0.2 ms: stays under the 1 ms limit for full deflection
 #define TEXT_PITCH   11
+// The display takes the top right corner of a character as its position. The scenes use the middle.
+#define CORNER_X     5
+#define CORNER_Y     5
 
 static void put_raw(frame_t *f, uint8_t code, int x, int y)
 {
@@ -16,6 +19,8 @@ static void put_raw(frame_t *f, uint8_t code, int x, int y)
 
 static void put(frame_t *f, uint8_t code, int x, int y)
 {
+    x += CORNER_X;
+    y += CORNER_Y;
     if (x < -127 || x > 127 || y < -127 || y > 127) {
         return;
     }
