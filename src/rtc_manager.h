@@ -66,6 +66,18 @@ int rtc_sync_from_esp(uint16_t ntp_year, uint8_t ntp_month, uint8_t ntp_day,
                       uint32_t ntp_epoch);
 
 /**
+ * @brief Store the difference between local time and UTC. Survives a reset, not a power cycle.
+ * @param minutes -720 to 840; other values are ignored
+ */
+void rtc_set_utc_offset(int minutes);
+
+/**
+ * @brief Get the local time of day
+ * @return 0 on success, -1 if the time has not been set from the network since power-up
+ */
+int rtc_get_local(uint8_t *hour, uint8_t *minute);
+
+/**
  * @brief Get RTC status information
  * @param status Pointer to rtc_status_t structure to fill
  * @return 0 on success, -1 on error

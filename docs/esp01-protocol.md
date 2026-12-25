@@ -1,14 +1,14 @@
 # ESP-01 ↔ STM32 Serial Protocol
 
-Serial protocol between the ESP-01 WiFi/NTP firmware (`esp01/src/main.cpp`, v2.0) and the STM32. Taken
-from the former `ESP01_STM32_INTEGRATION_GUIDE.md` and checked against the firmware source on 2026-10-03.
+Serial protocol between the ESP-01 WiFi/NTP firmware (`esp01/src/main.cpp`, v2.1) and the STM32. Taken
+from the former `ESP01_STM32_INTEGRATION_GUIDE.md` and checked against the firmware source on 2026-12-25.
 
 | | |
 |---|---|
 | Link | ESP-01 TX → PB7 (USART1_RX), ESP-01 RX ← PB6 (USART1_TX) |
 | Format | 115200 baud, 8N1 |
 | JSON framing | One object per line, terminated by `\n` |
-| Time source | `pool.ntp.org`, UTC (offset 0), re-synced every hour |
+| Time source | `pool.ntp.org`, UTC, re-synced every hour |
 
 **What the STM32 firmware uses today:** only JSON mode. It parses `{"type":"time",...}` lines (see
 `process_line()` in `src/main.c`) and ignores everything else. Binary packets are not parsed.
@@ -28,12 +28,17 @@ Time messages are only sent once NTP has synced.
 
 | Message | Example |
 |---|---|
-| Boot | `{"status":"boot","version":"2.0","tx_mode":"json","sync_interval":10}` |
+| Boot | `{"status":"boot","version":"2.1","tx_mode":"json","sync_interval":10}` |
 | WiFi connected | `{"status":"connected","ssid":"<ssid>","ip":"192.168.x.x","rssi":-69}` |
 | WiFi failed | `{"status":"connect_failed","ssid":"<ssid>"}` |
-| Fallback access point | `{"status":"ap_mode","ssid":"ESP01-Config","ip":"192.168.4.1"}` |
+| WiFi lost | `{"status":"disconnected"}` |
+| Login saved on the setup page | `{"status":"credentials_saved"}`, then reboots |
+| Setup network opened | `{"status":"ap_mode","ssid":"FEI30-xxxxxx","pass":"<password>","ip":"192.168.4.1"}` |
 | NTP synced | `{"status":"ntp_synced","server":"pool.ntp.org"}` |
-| Time | `{"type":"time","epoch":1791040206,"utc":"2026-10-03T15:10:06","year":2026,"month":10,"day":3,"hour":15,"minute":10,"second":6}` |
+| Time | `{"type":"time","epoch":1791040206,"utc":"2026-10-03T15:10:06","year":2026,"month":10,"day":3,"hour":15,"minute":10,"second":6,"offset":120}` |
+
+`offset` is the number of minutes from UTC to local time; all other time fields are UTC. The binary packet has
+no offset.
 
 ### Binary time packet
 
@@ -65,10 +70,11 @@ Each command is one JSON line.
 |---|---|---|
 | `{"cmd":"get_time"}` | A time message | – |
 | `{"cmd":"get_status"}` | `{"wifi_connected":true,"ap_mode":false,"time_synced":true,"ip":"...","rssi":-69}` | – |
-| `{"cmd":"get_config"}` | `{"tx_mode":0,"tx_mode_name":"json","sync_interval":10}` | – |
+| `{"cmd":"get_config"}` | `{"tx_mode":0,"tx_mode_name":"json","sync_interval":10,"tz":"CET-1CEST,M3.5.0,M10.5.0/3"}` | – |
 | `{"cmd":"set_mode","mode":"json\|binary\|both"}` | `{"status":"mode_updated","mode":"binary"}` | EEPROM |
 | `{"cmd":"set_interval","interval":60}` | `{"status":"interval_updated","interval":60}`, range 1–3600 s | EEPROM |
 | `{"cmd":"set_wifi","ssid":"...","pass":"..."}` | `{"status":"credentials_saved","action":"rebooting"}`, then reboots | EEPROM |
+| `{"cmd":"set_tz","tz":"CET-1CEST,M3.5.0,M10.5.0/3"}` | `{"status":"tz_updated","tz":"..."}`, POSIX format | EEPROM |
 | `{"cmd":"restart"}` | `{"status":"restarting"}` | – |
 
 ## 4. Errors
@@ -80,6 +86,8 @@ Each command is one JSON line.
 | `{"error":"unknown_command","cmd":"..."}` | Unknown `cmd` |
 | `{"error":"invalid_mode"}` / `{"error":"missing_mode"}` | Bad or missing `mode` in `set_mode` |
 | `{"error":"invalid_interval"}` | `interval` outside 1–3600 |
+| `{"error":"invalid_tz"}` | Time zone missing or not in POSIX format |
+| `{"error":"invalid_ssid_or_pass"}` | Name longer than 32, or password not 8 to 63 characters (or empty) |
 | `{"error":"missing_ssid_or_pass"}` | `set_wifi` without both fields |
 
 ## 5. Testing by hand

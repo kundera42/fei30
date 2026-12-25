@@ -8,7 +8,7 @@ STM32L432 as a USB-serial bridge. Written after the first successful flash on 20
 | What | Where |
 |---|---|
 | ESP-01 firmware (WiFi + NTP, Arduino/PlatformIO) | `esp01/` (imported 2026-10-03 from the old `kundera42/esp-01` repo) |
-| WiFi credentials | `esp01/include/secrets.h` (gitignored; copy from `secrets.example.h`) |
+| WiFi login | Not in the build. Entered on the setup page, see [UM.md](UM.md) §4.1 |
 | ESP-01 build output | `esp01/.pio/build/esp01_1m/firmware.bin` (`cmake --build build --target esp01`) |
 | esptool | `build/esptool-venv` (target `esptool-venv`, version pinned in `tools/esp_bridge/requirements.txt`) |
 | STM32 bridge firmware | `tools/esp_bridge/esp_bridge.c` (CMake target `esp-bridge`) |

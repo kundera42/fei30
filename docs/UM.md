@@ -17,7 +17,7 @@ For firmware internals, see [SPM.md](SPM.md).
 | Item | Notes |
 |---|---|
 | NUCLEO-L432KC | With the carrier board holding the ESP-01 |
-| ESP-01 / ESP-01S | Programmed with the firmware from `esp01/` and your WiFi credentials |
+| ESP-01 / ESP-01S | Programmed with the firmware from `esp01/` |
 | HW-706 BMP180 breakout | Has its own pull-ups and regulator |
 | Display | Connected to the DATA/CLOCK lines |
 | USB cable | Powers the board and provides programming and the COM port |
@@ -51,7 +51,16 @@ Nucleo pin names are the labels printed next to the header pins.
 | DATA | D0 | PA10 |
 | CLOCK | D10 | PA11 |
 
-### 3.4 Pins you must leave free
+### 3.4 Power board and front button (only with `POWER_BOARD=ON`)
+
+| Signal | Nucleo | MCU pin | Direction |
+|---|---|---|---|
+| EN, display supplies on | D3 | PB0 | to power board J5 pin 1 |
+| OK, +12 V and -12 V are on | D6 | PB1 | from power board J5 pin 2 |
+| FAULT, red light | D2 | PA12 | to power board J5 pin 3 |
+| Front button, to 0 V | D11 | PB5 | from the panel |
+
+### 3.5 Pins you must leave free
 
 A4 and A5 are bridged on the Nucleo to D4/D5, the ESP-01 serial lines. Don't connect anything else to
 them.
@@ -72,6 +81,25 @@ Afterwards the command prints one of these lines:
 
 To update the ESP-01 firmware, follow `docs/esp01-flashing.md`.
 
+### 4.1 Setting up WiFi
+
+The firmware contains no WiFi name or password. A new ESP-01 opens its own network:
+
+1. Read the name and password of the setup network on the COM port, in the line
+   `{"status":"ap_mode","ssid":"FEI30-xxxxxx","pass":"..."}`. The password is different for every module and
+   stays the same after a firmware update, so put it on a label.
+2. Join that network with a phone and open `http://192.168.4.1`.
+3. Fill in your WiFi name, password and time zone. The box restarts and joins your network.
+
+If your network can't be reached for 20 seconds, the setup network opens again. The box also keeps trying
+your network every minute, except while a phone is connected to the setup network.
+
+### 4.2 Switching the display (only with `POWER_BOARD=ON`)
+
+The display is off after every start. Press the front button to switch it on or off. It switches off by
+itself after 2 hours. A red light means that the supplies did not come up within 1 second, or dropped. The
+box does not retry; press once to clear the fault and once more to switch on.
+
 ## 5. Reading the output
 
 Open the ST-LINK virtual COM port (COM3 on the development PC; check Device Manager under "STMicroelectronics
@@ -85,10 +113,13 @@ RTC: 2026-10-03 15:10:06
 BMP180: T=30.0 C P=1031.04 hPa Alt=-147.1 m
 ```
 
+After every start there is one extra line with the reason, for example `RESET: power`, `RESET: watchdog` or
+`RESET: software`. With `POWER_BOARD=ON` there is also a `DISPLAY:` line (`off`, `starting`, `on`, `fault`).
+
 Every 10 s or so the ESP-01's time message is also passed through:
 
 ```
-{"type":"time","epoch":1791040206,"utc":"2026-10-03T15:10:06","year":2026,"month":10,"day":3,"hour":15,"minute":10,"second":6}
+{"type":"time","epoch":1791040206,"utc":"2026-10-03T15:10:06","year":2026,"month":10,"day":3,"hour":15,"minute":10,"second":6,"offset":120}
 ```
 
 | Field | Meaning |
@@ -99,7 +130,8 @@ Every 10 s or so the ESP-01's time message is also passed through:
 | `Alt=` | Altitude estimated from pressure against the standard 1013.25 hPa. Only meaningful relative to that reference; on a high-pressure day it reads below zero. |
 | `BMP180: no sensor` | The sensor did not answer. The firmware retries every second, so you can connect it while the board runs. |
 
-The time is UTC: the ESP-01 uses a UTC offset of 0.
+The reported time is UTC. The clock hands show local time, using `offset` (minutes from UTC). They appear
+once the ESP-01 has sent the time; until then only the hour markers are drawn.
 
 ## 6. Interpreting sensor readings
 
@@ -116,6 +148,6 @@ The time is UTC: the ESP-01 uses a UTC offset of 0.
 | No output on the COM port after flashing | Board started ST's built-in bootloader (PEMPTY) | Unplug and replug USB, or see SPM §7.1 |
 | No output at all | Wrong COM port or baud rate | Check Device Manager; use 115200 8N1 |
 | `BMP180: no sensor` | Wiring, SDA/SCL swapped, or no power to the breakout | Check §3.1; SCL is A6, SDA is D12 |
-| RTC shows `2025-01-01` | Board was just reflashed or reset and hasn't heard from the ESP-01 yet | Wait up to 10 s for the next ESP-01 time message |
-| RTC never updates | ESP-01 not on WiFi, or wrong credentials | Check `esp01/include/secrets.h`; watch for `{"type":"time"...}` lines |
+| RTC shows `2025-01-01`, no clock hands | Board was just powered up and hasn't heard from the ESP-01 yet | Wait up to 10 s for the next ESP-01 time message |
+| RTC never updates | ESP-01 not on WiFi, or wrong credentials | Look for the setup network (§4.1); watch for `{"type":"time"...}` lines |
 | Altitude strongly negative | High air pressure | Expected, see §5 |

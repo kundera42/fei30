@@ -13,8 +13,8 @@ cmake --build build --target flash
 
 Then open the ST-LINK COM port at 115200 8N1.
 
-For the ESP-01 firmware, first copy `esp01/include/secrets.example.h` to `esp01/include/secrets.h` and fill
-in your WiFi credentials. Then run `cmake --build build --target flash-esp01`.
+For the ESP-01 firmware, run `cmake --build build --target flash-esp01`. WiFi is set up from a phone, see
+[docs/UM.md](docs/UM.md) §4.1. For a box with the Mean Well power board, configure with `-DPOWER_BOARD=ON`.
 
 ## Documentation
 
