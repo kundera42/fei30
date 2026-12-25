@@ -1,6 +1,6 @@
 # ESP-01 ↔ STM32 Serial Protocol
 
-Serial protocol between the ESP-01 WiFi/NTP firmware (`esp01/src/main.cpp`, v2.1) and the STM32. Taken
+Serial protocol between the ESP-01 WiFi/NTP firmware (`esp01/src/main.cpp`, v3.0) and the STM32. Taken
 from the former `ESP01_STM32_INTEGRATION_GUIDE.md` and checked against the firmware source on 2026-12-25.
 
 | | |
@@ -10,8 +10,8 @@ from the former `ESP01_STM32_INTEGRATION_GUIDE.md` and checked against the firmw
 | JSON framing | One object per line, terminated by `\n` |
 | Time source | `pool.ntp.org`, UTC, re-synced every hour |
 
-**What the STM32 firmware uses today:** only JSON mode. It parses `{"type":"time",...}` lines (see
-`process_line()` in `src/main.c`) and ignores everything else. Binary packets are not parsed.
+**What the STM32 firmware uses today:** `{"type":"time",...}` lines in JSON mode, and the `$` lines of §5. It
+ignores everything else. Binary packets are not parsed.
 
 ## 1. Transmission modes
 
@@ -28,7 +28,7 @@ Time messages are only sent once NTP has synced.
 
 | Message | Example |
 |---|---|
-| Boot | `{"status":"boot","version":"2.1","tx_mode":"json","sync_interval":10}` |
+| Boot | `{"status":"boot","version":"3.0","tx_mode":"json","sync_interval":10}` |
 | WiFi connected | `{"status":"connected","ssid":"<ssid>","ip":"192.168.x.x","rssi":-69}` |
 | WiFi failed | `{"status":"connect_failed","ssid":"<ssid>"}` |
 | WiFi lost | `{"status":"disconnected"}` |
@@ -90,7 +90,51 @@ Each command is one JSON line.
 | `{"error":"invalid_ssid_or_pass"}` | Name longer than 32, or password not 8 to 63 characters (or empty) |
 | `{"error":"missing_ssid_or_pass"}` | `set_wifi` without both fields |
 
-## 5. Testing by hand
+## 5. Web app messages
+
+Lines of the form `$<payload>*HH`. `HH` is the XOR of all payload characters in hexadecimal. A line with a wrong
+checksum is dropped. The code is in `shared/link.c`, which both chips use.
+
+From the ESP-01 to the STM32:
+
+| Payload | Meaning |
+|---|---|
+| `D0`, `D1` | Display off, on |
+| `V<scene>` | 0 clock, 1 digital clock, 2 radar demo, 3 temperature and pressure, 4 own text, 5 planes |
+| `R<nm>` | Radius of the outer ring, 2–250 nautical miles |
+| `L<minutes>` | Sleep timer, 5–720 minutes |
+| `T<text>` | Own text; a vertical bar starts a new line |
+| `A<k>,<n>,<distance>,<bearing>,<track>,<altitude>,<speed>,<callsign>,<type>,<airline>` | Plane k of n, nearest first. Distance in 0.1 NM, track 999 = unknown, feet, knots. The list changes when the last plane is in. |
+| `A0,0` / `AX` | No planes in range / no answer from the receiver |
+| `W` | Send pictures of the tube for the next 5 seconds |
+| `UB<size>,<crc32>` | Start an update: erase the space for it |
+| `UD<offset>,<base64>` | Up to 128 bytes of the new program |
+| `UE` | All sent: check it, restart and install |
+
+From the STM32 to the ESP-01:
+
+| Payload | Meaning |
+|---|---|
+| `S<state>,<fault>,<scene>,<range>,<minutes left>,<temp 0.1 °C>,<Pa>,<uptime s>,<loader>,<power board>,<version>,<reset reason>` | Every second. State: 0 off, 1 starting, 2 on, 3 fault. Temperature is empty without a sensor. |
+| `F<base64>` | Picture of the tube, twice a second while watched: code, x, y per character |
+| `UR<offset>` | Ready for the data at this offset |
+| `UI` | The program is complete and will be installed |
+| `UX<reason>` | The update was refused |
+
+The settings are kept in the ESP-01. It sends them again when the STM32 has restarted or reports other values.
+
+## 6. Web interface
+
+All pages need HTTP Digest login. Requests that change something also need the header `X-FEI30: 1`.
+
+| Request | Use |
+|---|---|
+| `GET /app` | The web app (`web/index.html`, compressed into the firmware) |
+| `GET /api/state` | Everything the app shows, as JSON |
+| `POST /api/set` | `on`, `scene`, `range`, `sleep`, `text`, `receiver`, `password` |
+| `POST /update?chip=stm\|esp&size=<bytes>&crc=<crc32>` | New firmware as form data |
+
+## 7. Testing by hand
 
 Flash the USART bridge (`cmake --build build --target flash-esp-bridge`), open COM3 at 115200 and type
 commands. Restore the application with `cmake --build build --target flash`. See `esp01-flashing.md`.

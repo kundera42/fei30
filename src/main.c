@@ -7,17 +7,23 @@
 #include "spi_bitbang_master.h"
 #include "rtc_manager.h"
 #include "bmp180.h"
-#if POWER_BOARD
 #include "display_power.h"
+#include "link.h"
+#include "scenes.h"
+#if LOADER
+#include "update.h"
 #endif
 
-#define M_PI 3.14159265358979323846
+#define FW_VERSION "3.0"
 
 #define LED_GPIO_PORT GPIOA
 #define LED_PIN       GPIO_PIN_5
 #define OUT_PORT    GPIOA
 #define OUT_PIN     GPIO_PIN_8   // PA8
-#define ESP_RX_BUF_LEN 256
+#define ESP_RX_BUF_LEN 1024   // DMA ring, 89 ms at 115200 baud; the longest frame takes about 30 ms
+#define ESP_LINE_MAX   256
+#define ESP_TX_BUF_LEN 640    // a picture of the tube: 150 characters of 3 bytes in base64
+#define FRAME_MIN_MS   10     // same brightness for scenes with few characters
 
 // Watchdog: LSI (about 32 kHz) / 32, so the timeout is about 2 s
 #define WATCHDOG_RELOAD 2000u
@@ -33,19 +39,30 @@
 #define DISP_FAULT_PIN   GPIO_PIN_12  // Nucleo D2, high = red light
 #define DISP_BUTTON_PORT GPIOB
 #define DISP_BUTTON_PIN  GPIO_PIN_5   // Nucleo D11, button to 0 V
+#endif
 
 static display_power_t display_power;
-#endif
+static link_state_t box;          // scene and requests from the web app
+static frame_t frame;
 
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 I2C_HandleTypeDef hi2c3;
 DMA_HandleTypeDef hdma_usart1_rx;
+DMA_HandleTypeDef hdma_usart1_tx;
 DMA_HandleTypeDef hdma_usart2_tx;
 
-static char esp_rx_line[ESP_RX_BUF_LEN];
-static volatile uint8_t uart_rx_busy = 0;
-static char echo_buffer[ESP_RX_BUF_LEN + 1];  // +1 for newline
+static uint8_t esp_rx_ring[ESP_RX_BUF_LEN];
+static uint16_t esp_rx_tail;
+static char esp_line[ESP_LINE_MAX];
+static uint16_t esp_line_len;
+static bool esp_line_bad;
+static char esp_tx_buf[ESP_TX_BUF_LEN];
+#if LOADER
+static char update_reply[24];     // waits here until the link is free
+static uint32_t restart_at;
+#endif
+static char echo_buffer[ESP_LINE_MAX + 1];  // +1 for newline
 static volatile uint8_t echo_busy = 0;
 
 // Periodic status (RTC time + BMP180 reading) transmission buffer
@@ -54,119 +71,6 @@ static volatile uint8_t status_tx_busy = 0;
 
 static const char *reset_cause = "";
 
-// Character matrices for aircraft display digits 0-9
-static const uint8_t digit_patterns[10][6][3] = {
-    // Digit 0
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x9d},
-        {0x9c, 0x0a, 0x9d},
-        {0x9c, 0x0a, 0x9d},
-        {0x9c, 0x0a, 0x9d},
-        {0xa9, 0x9a, 0xaa}
-    },
-    // Digit 1
-    {
-        {0x20, 0xd9, 0x20},
-        {0x9a, 0x95, 0x20},
-        {0x20, 0x95, 0x20},
-        {0x20, 0x95, 0x20},
-        {0x20, 0x95, 0x20},
-        {0x20, 0x9a, 0x20}
-    },
-    // Digit 2
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x20, 0x0a, 0x9d},
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x20},
-        {0x9c, 0x0a, 0x20},
-        {0xa0, 0xa1, 0xa2}
-    },
-    // Digit 3
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x20, 0x0a, 0x9d},
-        {0xaa, 0x9b, 0xa9},
-        {0x20, 0x0a, 0x9d},
-        {0x20, 0x0a, 0x9d},
-        {0xa0, 0xa1, 0xa2}
-    },
-    // Digit 4
-    {
-        {0x20, 0x20, 0x20},
-        {0x9c, 0x0a, 0x9d},
-        {0xaa, 0x9b, 0xa9},
-        {0x20, 0x0a, 0x9d},
-        {0x20, 0x0a, 0x9d},
-        {0x20, 0x20, 0x20}
-    },
-    // Digit 5
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x0a},
-        {0x9c, 0x96, 0x0a},
-        {0x0a, 0x0a, 0x9d},
-        {0x0a, 0x0a, 0x9d},
-        {0xa9, 0x9a, 0xaa}
-    },
-    // Digit 6
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x20},
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x9d},
-        {0x9c, 0x0a, 0x9d},
-        {0xa0, 0xa1, 0xa2}
-    },
-    // Digit 7
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x20, 0x0a, 0x9d},
-        {0x20, 0x0a, 0x9d},
-        {0x20, 0x0a, 0x9d},
-        {0x20, 0x0a, 0x9d},
-        {0x20, 0x20, 0x20}
-    },
-    // Digit 8
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x9d},
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x9d},
-        {0x9c, 0x0a, 0x9d},
-        {0xa0, 0xa1, 0xa2}
-    },
-    // Digit 9
-    {
-        {0xaa, 0x9b, 0xa9},
-        {0x9c, 0x0a, 0x9d},
-        {0x9c, 0x96, 0x9d},
-        {0x0a, 0x0a, 0x9d},
-        {0x0a, 0x0a, 0x9d},
-        {0xa9, 0x9a, 0xaa}
-    }
-};
-
-// Colon separator
-static const uint8_t colon_on[6][1] = {
-    {0x20},
-    {0xec},
-    {0x20},
-    {0x20},
-    {0xee},
-    {0x20}
-};
-
-static const uint8_t colon_off[6][1] = {
-    {0x20},
-    {0x20},
-    {0x20},
-    {0x20},
-    {0x20},
-    {0x20}
-};
-
 static void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
@@ -174,13 +78,16 @@ static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_I2C3_Init(void);
 static void start_uart_rx(void);
-static void process_line(const char *line);
+static void esp_receive(void);
+static bool esp_send(const char *payload);
+static void handle_requests(void);
+static void send_to_esp(void);
+static void draw_scene(void);
+static void process_line(char *line);
 static int has_type_time(const char *line);
 static int parse_int_field(const char *line, const char *key, int *out);
 static void echo_line_usart2(const char *line);
 static void send_status_usart2(void);
-static void draw_line(int8_t x0, int8_t y0, int8_t x1, int8_t y1, uint8_t character);
-static void draw_clock_hands(uint8_t hour, uint8_t minute);
 static void watchdog_start(void);
 static const char *read_reset_cause(void);
 static bool display_update(void);
@@ -200,151 +107,87 @@ int main(void)
     MX_I2C3_Init();
     bmp180_init(&hi2c3, 3, 1000);  // ultra high resolution, 1 Hz; retries if absent
     start_uart_rx();
+    link_init(&box);
 
-    static int i, j;
-    static int8_t posx, posy;
-    static uint32_t blink_counter = 0;
-    static float circle_angle = 0.0f;
-    static uint32_t last_rtc_send_tick = 0;
-
+    uint32_t last_status = 0;
     while (1)
     {
         IWDG->KR = 0xAAAA;  // the only place that feeds the watchdog
+        uint32_t frame_start = HAL_GetTick();
+
         bmp180_poll();
+        esp_receive();
+        handle_requests();
 
-        // Reception stops if a restart fails in the interrupt; pick it up again here
-        if (huart1.RxState == HAL_UART_STATE_READY) {
-            start_uart_rx();
-        }
-
-        // Send RTC time and sensor reading every 1000ms (1 second)
-        uint32_t current_tick = HAL_GetTick();
-        if (current_tick - last_rtc_send_tick >= 1000) {
+        if (frame_start - last_status >= 1000) {
             send_status_usart2();
-            last_rtc_send_tick = current_tick;
+            last_status = frame_start;
         }
+        send_to_esp();
 
-        if (!display_update()) {
-            continue;   // display is off, nothing to draw
-        }
-
-        // Local time; unknown until the ESP-01 has sent the time once
-        uint8_t hour = 0;
-        uint8_t minute = 0;
-        bool time_known = rtc_get_local(&hour, &minute) == 0;
-
-        // Calculate individual digits
-        uint8_t hour_tens = (hour / 10);
-        uint8_t hour_ones = (hour % 10) + 1;
-        uint8_t min_tens = minute / 10;
-        uint8_t min_ones = minute % 10;
-
-        // // Display HH:MM format
-        // // First digit (hour tens) - starting at position -80
-        // posx = -80;
-        // for (j = 0; j < 3; j++) {
-        //     posy = 40;
-        //     for (i = 0; i < 6; i++) {
-        //         bitbang_character(digit_patterns[hour_tens][i][j], posy, posx);
-        //         posy -= 10;
-        //     }
-        //     posx += 10;
-        // }
-
-        // // Second digit (hour ones) - starting at position -40
-        // posx = -40;
-        // for (j = 0; j < 3; j++) {
-        //     posy = 40;
-        //     for (i = 0; i < 6; i++) {
-        //         bitbang_character(digit_patterns[hour_ones][i][j], posy, posx);
-        //         posy -= 10;
-        //     }
-        //     posx += 10;
-        // }
-
-        // // Colon separator - blinking at position 5
-        // posx = 5;
-        // const uint8_t (*colon_pattern)[1] = (blink_counter < 50) ? colon_on : colon_off;
-        // posy = 40;
-        // for (i = 0; i < 6; i++) {
-        //     bitbang_character(colon_pattern[i][0], posy, posx);
-        //     posy -= 10;
-        // }
-
-        // // Third digit (minute tens) - starting at position 27
-        // posx = 27;
-        // for (j = 0; j < 3; j++) {
-        //     posy = 40;
-        //     for (i = 0; i < 6; i++) {
-        //         bitbang_character(digit_patterns[min_tens][i][j], posy, posx);
-        //         posy -= 10;
-        //     }
-        //     posx += 10;
-        // }
-
-        // // Fourth digit (minute ones) - starting at position 67
-        // posx = 67;
-        // for (j = 0; j < 3; j++) {
-        //     posy = 40;
-        //     for (i = 0; i < 6; i++) {
-        //         bitbang_character(digit_patterns[min_ones][i][j], posy, posx);
-        //         posy -= 10;
-        //     }
-        //     posx += 10;
-        // }
-
-        // Draw hour markers (1-12) at clock positions
-        const float hour_radius = 100.0f;
-        for (int hour = 1; hour <= 12; hour++) {
-            // Calculate angle for this hour (12 o'clock = top = 90°, clockwise)
-            // angle = 90° - (hour * 30°) for standard clock positions
-            float hour_angle = (M_PI / 2.0f) - ((hour % 12) * M_PI / 6.0f);
-
-            int8_t hour_x = (int8_t)(hour_radius * cosf(hour_angle));
-            int8_t hour_y = (int8_t)(hour_radius * sinf(hour_angle));
-
-            // Display digit: 0x31='1', 0x32='2', etc. For 10-12, just use first digit
-            uint8_t digit_char;
-            if (hour < 10) {
-                digit_char = 0x30 + hour;  // '1' through '9'
-            } else if (hour == 10) {
-                digit_char = 0x31;  // '1' for position 10
-            } else if (hour == 11) {
-                digit_char = 0x31;  // '1' for position 11
-            } else {
-                digit_char = 0x31;  // '1' for position 12
+        if (display_update()) {
+            draw_scene();
+            while (HAL_GetTick() - frame_start < FRAME_MIN_MS) {
             }
-
-            bitbang_character(digit_char, hour_y, hour_x);
         }
-
-        if (time_known) {
-            draw_clock_hands(hour, minute);
-        }
-
-        bitbang_character(0xE2, 0,0);
-        // Circular motion - character moves in a circle around the display
-        // const float orbit_radius = 60.0f;
-        // int8_t circle_x = (int8_t)(orbit_radius * cosf(circle_angle));
-        // int8_t circle_y = (int8_t)(orbit_radius * sinf(circle_angle));
-
-        // bitbang_character(0xE2, circle_y, circle_x);
-
-        // Update angle - increment by PI/1000 per frame for ~2 second rotation
-        // circle_angle -= (M_PI / 10.0f);
-        // if (circle_angle <= (2.0f * M_PI)) {
-        //     circle_angle += (2.0f * M_PI);
-        // }
-
-        // Blink counter for colon
-        blink_counter++;
-        if (blink_counter >= 100) {
-            blink_counter = 0;
-        }
-
-        // Small delay for performance tuning
-        // HAL_Delay(1);
     }
+}
+
+static void draw_scene(void)
+{
+    scene_in_t *in = &box.scene;
+    rtc_time_t t;
+    in->ms = HAL_GetTick();
+    in->time_ok = rtc_get_local(&in->hour, &in->minute) == 0 && rtc_get_time(&t) == 0;
+    if (in->time_ok) {
+        in->second = t.second;
+    }
+
+    bmp180_reading_t r;
+    in->env_ok = bmp180_get(&r) == 0;
+    if (in->env_ok) {
+        in->temp_dc = r.temperature_dc;
+        in->press_pa = r.pressure_pa;
+    }
+
+    scene_render(in, &frame);
+    for (uint16_t i = 0; i < frame.n; i++) {
+        // A long frame may not delay the reaction to a supply failure
+        if (i % 16 == 15 && !display_update()) {
+            return;
+        }
+        bitbang_character(frame.g[i].code, frame.g[i].y, frame.g[i].x);
+    }
+}
+
+/// @brief Carry out what the web app asked for
+static void handle_requests(void)
+{
+    uint32_t now = HAL_GetTick();
+
+    if (box.sleep_min) {
+        display_power.max_on_ms = box.sleep_min * 60000u;
+        box.sleep_min = 0;
+    }
+    if (box.power >= 0) {
+        dp_request(&display_power, now, box.power == 1);
+        box.power = -1;
+    }
+
+#if LOADER
+    if (!update_reply[0]) {
+        update_poll(now, update_reply);
+    }
+    if (update_state != UPDATE_IDLE && dp_enable(&display_power)) {
+        dp_request(&display_power, now, false);  // the button can't switch it on during an update
+    }
+    if (update_state == UPDATE_READY && !restart_at) {
+        restart_at = now + 500;                  // time to send the answer
+    }
+    if (restart_at && (int32_t)(now - restart_at) >= 0) {
+        NVIC_SystemReset();
+    }
+#endif
 }
 
 static void MX_GPIO_Init(void)
@@ -388,6 +231,11 @@ static void MX_GPIO_Init(void)
     HAL_Delay(1);  // let the button pull-up settle
     dp_init(&display_power, HAL_GetTick(),
             HAL_GPIO_ReadPin(DISP_BUTTON_PORT, DISP_BUTTON_PIN) == GPIO_PIN_RESET);
+#else
+    // The display has its own supply: "off" only stops the drawing, and there is no time limit
+    dp_init(&display_power, HAL_GetTick(), false);
+    display_power.max_on_ms = 0;
+    dp_request(&display_power, HAL_GetTick(), true);
 #endif
 }
 
@@ -397,21 +245,28 @@ static void MX_GPIO_Init(void)
  */
 static bool display_update(void)
 {
+    uint32_t now = HAL_GetTick();
 #if POWER_BOARD
-    dp_step(&display_power, HAL_GetTick(),
+    bmp180_reading_t r;
+    if (bmp180_get(&r) == 0) {
+        dp_temperature(&display_power, now, r.temperature_dc);
+    }
+    dp_step(&display_power, now,
             HAL_GPIO_ReadPin(DISP_BUTTON_PORT, DISP_BUTTON_PIN) == GPIO_PIN_RESET,
             HAL_GPIO_ReadPin(DISP_OK_PORT, DISP_OK_PIN) == GPIO_PIN_SET);
 
     HAL_GPIO_WritePin(DISP_EN_PORT, DISP_EN_PIN, dp_enable(&display_power) ? GPIO_PIN_SET : GPIO_PIN_RESET);
     HAL_GPIO_WritePin(DISP_FAULT_PORT, DISP_FAULT_PIN,
                       display_power.state == DP_FAULT ? GPIO_PIN_SET : GPIO_PIN_RESET);
+#else
+    dp_step(&display_power, now, false, true);
+#endif
 
     if (display_power.state != DP_ON) {
         // Don't drive the inputs of an unpowered display
         HAL_GPIO_WritePin(GPIOA, GPIO_PIN_10 | GPIO_PIN_11, GPIO_PIN_RESET);
         return false;
     }
-#endif
     return true;
 }
 
@@ -445,7 +300,7 @@ static void MX_DMA_Init(void)
     // Enable DMA1 clock
     __HAL_RCC_DMA1_CLK_ENABLE();
 
-    // Configure DMA for USART1 RX (DMA1 Channel 5)
+    // USART1 RX (DMA1 Channel 5): fills a ring that the main loop empties, without interrupts
     hdma_usart1_rx.Instance = DMA1_Channel5;
     hdma_usart1_rx.Init.Request = DMA_REQUEST_2;  // USART1_RX
     hdma_usart1_rx.Init.Direction = DMA_PERIPH_TO_MEMORY;
@@ -453,19 +308,26 @@ static void MX_DMA_Init(void)
     hdma_usart1_rx.Init.MemInc = DMA_MINC_ENABLE;
     hdma_usart1_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
     hdma_usart1_rx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
-    hdma_usart1_rx.Init.Mode = DMA_NORMAL;
-    hdma_usart1_rx.Init.Priority = DMA_PRIORITY_LOW;
+    hdma_usart1_rx.Init.Mode = DMA_CIRCULAR;
+    hdma_usart1_rx.Init.Priority = DMA_PRIORITY_HIGH;
 
     if (HAL_DMA_Init(&hdma_usart1_rx) != HAL_OK) {
         Error_Handler();
     }
 
-    // Disable half-transfer interrupt (only want complete transfer + idle)
-    __HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT);
+    // USART1 TX (DMA1 Channel 4)
+    hdma_usart1_tx.Instance = DMA1_Channel4;
+    hdma_usart1_tx.Init = hdma_usart1_rx.Init;
+    hdma_usart1_tx.Init.Direction = DMA_MEMORY_TO_PERIPH;
+    hdma_usart1_tx.Init.Mode = DMA_NORMAL;
+    hdma_usart1_tx.Init.Priority = DMA_PRIORITY_LOW;
 
-    // DMA interrupt priority
-    HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 5, 0);
-    HAL_NVIC_EnableIRQ(DMA1_Channel5_IRQn);
+    if (HAL_DMA_Init(&hdma_usart1_tx) != HAL_OK) {
+        Error_Handler();
+    }
+
+    HAL_NVIC_SetPriority(DMA1_Channel4_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(DMA1_Channel4_IRQn);
 
     // Configure DMA for USART2 TX (DMA1 Channel 7)
     hdma_usart2_tx.Instance = DMA1_Channel7;
@@ -508,9 +370,12 @@ static void MX_USART1_UART_Init(void)
     huart1.Init.Mode = UART_MODE_TX_RX;
     huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
     huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+    // A late read must not stop reception: a damaged line is dropped by its checksum
+    huart1.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_RXOVERRUNDISABLE_INIT;
+    huart1.AdvancedInit.OverrunDisable = UART_ADVFEATURE_OVERRUN_DISABLE;
 
-    // Link DMA handle to UART
     __HAL_LINKDMA(&huart1, hdmarx, hdma_usart1_rx);
+    __HAL_LINKDMA(&huart1, hdmatx, hdma_usart1_tx);
 
     HAL_UART_Init(&huart1);
 
@@ -587,14 +452,93 @@ static void MX_I2C3_Init(void)
 
 static void start_uart_rx(void)
 {
-    // Use DMA with idle line detection - receives until line goes idle (message complete)
-    HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, (uint8_t *)esp_rx_line, ESP_RX_BUF_LEN);
-    if (status == HAL_OK) {
-        // HAL enables the half-transfer interrupt on every start. A time line is about as long as half
-        // the buffer, so that interrupt would hand us a line that is cut off.
-        __HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT);
+    if (HAL_UART_Receive_DMA(&huart1, esp_rx_ring, ESP_RX_BUF_LEN) != HAL_OK) {
+        Error_Handler();
     }
-    // On failure the main loop tries again
+    // The HAL stops reception on a noise or framing error, which the ESP-01's start-up messages at
+    // another baud rate always cause. With these interrupts off, reception just goes on.
+    CLEAR_BIT(huart1.Instance->CR3, USART_CR3_EIE);
+    CLEAR_BIT(huart1.Instance->CR1, USART_CR1_PEIE);
+    __HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT | DMA_IT_TC | DMA_IT_TE);
+    esp_rx_tail = 0;
+}
+
+/// @brief Take the received characters out of the ring and handle complete lines
+static void esp_receive(void)
+{
+    uint16_t head = (uint16_t)((ESP_RX_BUF_LEN - __HAL_DMA_GET_COUNTER(&hdma_usart1_rx)) % ESP_RX_BUF_LEN);
+    while (esp_rx_tail != head) {
+        char c = (char)esp_rx_ring[esp_rx_tail];
+        esp_rx_tail = (esp_rx_tail + 1) % ESP_RX_BUF_LEN;
+        if (c == '\n') {
+            esp_line[esp_line_len] = '\0';
+            if (esp_line_len && !esp_line_bad) {
+                process_line(esp_line);
+            }
+            esp_line_len = 0;
+            esp_line_bad = false;
+        } else if (c == '\0' || esp_line_len >= ESP_LINE_MAX - 1) {
+            esp_line_bad = true;   // skip the rest of this line
+        } else {
+            esp_line[esp_line_len++] = c;
+        }
+    }
+}
+
+/// @brief Send one message to the ESP-01. Returns false if the previous one is still on its way.
+static bool esp_send(const char *payload)
+{
+    if (huart1.gState != HAL_UART_STATE_READY) {
+        return false;
+    }
+    size_t n = link_wrap(esp_tx_buf, sizeof(esp_tx_buf), payload);
+    return n && HAL_UART_Transmit_DMA(&huart1, (uint8_t *)esp_tx_buf, (uint16_t)n) == HAL_OK;
+}
+
+/// @brief Status every second, and a picture of the tube twice a second while somebody watches
+static void send_to_esp(void)
+{
+    static uint32_t last_status, last_picture;
+    static char out[ESP_TX_BUF_LEN];
+    uint32_t now = HAL_GetTick();
+
+#if LOADER
+    if (update_reply[0]) {
+        if (esp_send(update_reply)) {
+            update_reply[0] = '\0';
+        }
+        return;
+    }
+    if (update_state != UPDATE_IDLE) {
+        return;
+    }
+#endif
+
+    if (now - last_status >= 1000) {
+        const display_power_t *dp = &display_power;
+        uint32_t left = 0;
+        if (dp->state == DP_ON && dp->max_on_ms) {
+            left = (dp->max_on_ms - (now - dp->state_since)) / 60000u + 1;
+        }
+        char env[24] = ",";
+        bmp180_reading_t r;
+        if (bmp180_get(&r) == 0) {
+            snprintf(env, sizeof(env), "%d,%ld", r.temperature_dc, (long)r.pressure_pa);
+        }
+        snprintf(out, sizeof(out), "S%d,%d,%d,%d,%lu,%s,%lu,%d,%d,%s,%s", dp->state, dp->fault,
+                 box.scene.scene, box.scene.range, (unsigned long)left, env, (unsigned long)(now / 1000u),
+                 LOADER, POWER_BOARD, FW_VERSION, reset_cause);
+        if (esp_send(out)) {
+            last_status = now;
+        }
+    } else if ((int32_t)(box.watch_until - now) > 0 && now - last_picture >= 500 &&
+               display_power.state == DP_ON) {
+        out[0] = 'F';
+        base64_encode(out + 1, (const uint8_t *)frame.g, frame.n * sizeof(glyph_t));
+        if (esp_send(out)) {
+            last_picture = now;
+        }
+    }
 }
 
 static int parse_int_field(const char *line, const char *key, int *out)
@@ -630,8 +574,33 @@ static int has_type_time(const char *line)
     return strstr(line, "\"type\":\"time\"") != NULL;
 }
 
-static void process_line(const char *line)
+static void process_line(char *line)
 {
+    HAL_GPIO_TogglePin(OUT_PORT, OUT_PIN);  // PA8 shows that lines arrive
+
+    if (line[0] == '$') {
+        const char *payload = link_check(line);
+        if (!payload) {
+            return;  // damaged
+        }
+        if (payload[0] == 'U') {
+#if LOADER
+            // Switch off first; the command is sent again when no answer comes
+            if (dp_enable(&display_power)) {
+                box.power = 0;
+            } else {
+                update_command(payload, HAL_GetTick(), update_reply);
+            }
+#else
+            esp_send("UXno loader");
+#endif
+        } else {
+            link_command(&box, payload, HAL_GetTick());
+        }
+        return;
+    }
+
+    echo_line_usart2(line);  // the ESP-01's JSON messages are for people as well
     if (!has_type_time(line)) {
         return;
     }
@@ -665,7 +634,7 @@ static void echo_line_usart2(const char *line)
     }
 
     size_t len = strlen(line);
-    if (len > 0 && len < ESP_RX_BUF_LEN) {
+    if (len > 0 && len < ESP_LINE_MAX) {
         echo_busy = 1;
 
         // Copy to echo buffer and add newline
@@ -685,10 +654,11 @@ static void send_status_usart2(void)
     }
 
     int len = 0;
-    if (reset_cause) {
+    static bool reset_reported;
+    if (!reset_reported) {
         // Once after every start
         len = snprintf(status_tx_buffer, sizeof(status_tx_buffer), "RESET: %s\n", reset_cause);
-        reset_cause = NULL;
+        reset_reported = true;
     }
 
 #if POWER_BOARD
@@ -727,37 +697,6 @@ static void send_status_usart2(void)
     }
 }
 
-// DMA RX Event callback - called when idle line detected or buffer full
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
-{
-    if (huart->Instance != USART1) {
-        return;
-    }
-
-    // Prevent duplicate processing if callback fires multiple times
-    if (uart_rx_busy) {
-        return;
-    }
-    uart_rx_busy = 1;
-
-    // Toggle PA8 to show callback is being called
-    HAL_GPIO_TogglePin(OUT_PORT, OUT_PIN);
-
-    // Null-terminate the received data
-    if (Size > 0 && Size < ESP_RX_BUF_LEN) {
-        esp_rx_line[Size] = '\0';
-
-        // Process and echo the line
-        process_line(esp_rx_line);
-        echo_line_usart2(esp_rx_line);  // Non-blocking DMA echo
-    }
-
-    // Restart DMA reception for next message
-    start_uart_rx();
-
-    uart_rx_busy = 0;
-}
-
 // UART TX complete callback - called when DMA finishes transmitting
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
@@ -770,9 +709,7 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 // UART error callback to restart reception on error
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART1) {
-        start_uart_rx();
-    } else if (huart->Instance == USART2) {
+    if (huart->Instance == USART2) {
         echo_busy = 0;      // Clear busy flag on error
         status_tx_busy = 0; // Clear status busy flag on error
     }
@@ -852,82 +789,6 @@ static void SystemClock_Config(void)
     {
         Error_Handler();
     }
-}
-
-/**
- * @brief Draws a line using Bresenham's algorithm with pixel character 0xD5
- * @param x0 Starting X coordinate
- * @param y0 Starting Y coordinate
- * @param x1 Ending X coordinate
- * @param y1 Ending Y coordinate
- * @param character Character to use for drawing (typically 0xD5 for pixels)
- */
-static void draw_line(int8_t x0, int8_t y0, int8_t x1, int8_t y1, uint8_t character)
-{
-    int16_t dx = abs(x1 - x0);  // Use int16_t to prevent overflow
-    int16_t dy = abs(y1 - y0);
-    int8_t sx = (x0 < x1) ? 1 : -1;
-    int8_t sy = (y0 < y1) ? 1 : -1;
-    int16_t err = dx - dy;       // Error term needs int16_t
-    int8_t x = x0;
-    int8_t y = y0;
-    uint8_t step_counter = 0;
-    const uint8_t step_size = 5;  // Draw every 3rd pixel
-
-    while (1) {
-        // Draw pixel at current position (only every Nth step)
-        if (step_counter % step_size == 0) {
-            bitbang_character(character, y, x);
-        }
-        step_counter++;
-
-        // Check if we've reached the end point
-        if (x == x1 && y == y1) {
-            break;
-        }
-
-        int16_t e2 = 2 * err;  // This can overflow int8_t, needs int16_t
-
-        if (e2 > -dy) {
-            err -= dy;
-            x += sx;
-        }
-
-        if (e2 < dx) {
-            err += dx;
-            y += sy;
-        }
-    }
-}
-
-/**
- * @brief Draws hour and minute hands on the clock display
- * @param hour Current hour (0-23)
- * @param minute Current minute (0-59)
- */
-static void draw_clock_hands(uint8_t hour, uint8_t minute)
-{
-    // Convert 24-hour to 12-hour format for clock hand positioning
-    uint8_t hour_12 = hour % 12;
-
-    // Calculate minute hand angle (12 o'clock = top = 90°, clockwise)
-    // Each minute = 6 degrees, minute hand length = 80 pixels
-    float minute_angle = (M_PI / 2.0f) - (minute * M_PI / 30.0f);
-    int8_t minute_x = (int8_t)(80.0f * cosf(minute_angle));
-    int8_t minute_y = (int8_t)(80.0f * sinf(minute_angle));
-
-    // Calculate hour hand angle
-    // Each hour = 30 degrees, plus offset for minutes (0.5 degrees per minute)
-    // Hour hand length = 50 pixels
-    float hour_angle = (M_PI / 2.0f) - ((hour_12 * M_PI / 6.0f) + (minute * M_PI / 360.0f));
-    int8_t hour_x = (int8_t)(50.0f * cosf(hour_angle));
-    int8_t hour_y = (int8_t)(50.0f * sinf(hour_angle));
-
-    // Draw minute hand (from center to minute position) with pixel character 0xD5
-    draw_line(0, 0, minute_x, minute_y, 0xD5);
-
-    // Draw hour hand (from center to hour position) with pixel character 0xD5
-    draw_line(0, 0, hour_x, hour_y, 0xD5);
 }
 
 // Also called by the CPU fault handlers. Restarting is safe: the display supplies start off.

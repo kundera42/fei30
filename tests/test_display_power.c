@@ -79,5 +79,40 @@ int main(void)
     run(2000, false, true); CHECK(dp.state == DP_OFF);
 
     printf(failures ? "FAILED\n" : "ok\n");
+    // Web app: on, sleep time, off
+    dp_init(&dp, now, false);
+    dp.max_on_ms = 5 * 60000;
+    dp_request(&dp, now, true);
+    run(100, false, true);
+    CHECK(dp.state == DP_ON);
+    run(5 * 60000, false, true);
+    CHECK(dp.state == DP_OFF);
+    dp_request(&dp, now, true);
+    run(100, false, true);
+    dp_request(&dp, now, false);
+    CHECK(!dp_enable(&dp));
+
+    // No start time limit skipped: a request without an OK signal still ends in a fault, and stays there
+    dp_request(&dp, now, true);
+    run(1100, false, false);
+    CHECK(dp.state == DP_FAULT && dp.fault == DP_NO_START);
+    run(60000, false, true);
+    CHECK(dp.state == DP_FAULT);
+
+    // Too warm: off. A new request in a hot box fails again.
+    dp_request(&dp, now, true);
+    run(100, false, true);
+    dp_temperature(&dp, now, 599);
+    CHECK(dp.state == DP_ON && dp.fault == DP_OK);
+    dp_temperature(&dp, now, 600);
+    CHECK(!dp_enable(&dp) && dp.fault == DP_TOO_HOT);
+
+    // Without a power board: no limit
+    dp_init(&dp, now, false);
+    dp.max_on_ms = 0;
+    dp_request(&dp, now, true);
+    run(3 * 60 * 60 * 1000, false, true);
+    CHECK(dp.state == DP_ON);
+
     return failures != 0;
 }

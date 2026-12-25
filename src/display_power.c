@@ -6,9 +6,39 @@ static void enter(display_power_t *dp, dp_state_t state, uint32_t now)
     dp->state_since = now;
 }
 
+static void fail(display_power_t *dp, dp_fault_t reason, uint32_t now)
+{
+    enter(dp, DP_FAULT, now);
+    dp->fault = reason;
+}
+
+static void start(display_power_t *dp, uint32_t now)
+{
+    enter(dp, DP_STARTING, now);
+    dp->fault = DP_OK;
+}
+
+void dp_request(display_power_t *dp, uint32_t now, bool on)
+{
+    if (on && !dp_enable(dp)) {
+        start(dp, now);
+    } else if (!on) {
+        enter(dp, DP_OFF, now);
+    }
+}
+
+void dp_temperature(display_power_t *dp, uint32_t now, int temperature_dc)
+{
+    if (dp_enable(dp) && temperature_dc >= DP_HOT_DC) {
+        fail(dp, DP_TOO_HOT, now);
+    }
+}
+
 void dp_init(display_power_t *dp, uint32_t now, bool button_down)
 {
     enter(dp, DP_OFF, now);
+    dp->fault = DP_OK;
+    dp->max_on_ms = DP_MAX_ON_MS;
     dp->ok_high_at = now;
     dp->button_since = now;
     dp->button_raw = button_down;
@@ -40,7 +70,7 @@ void dp_step(display_power_t *dp, uint32_t now, bool button_down, bool supplies_
     switch (dp->state) {
     case DP_OFF:
         if (pressed) {
-            enter(dp, DP_STARTING, now);
+            start(dp, now);
         }
         break;
 
@@ -50,15 +80,15 @@ void dp_step(display_power_t *dp, uint32_t now, bool button_down, bool supplies_
         } else if (supplies_ok) {
             enter(dp, DP_ON, now);
         } else if (now - dp->state_since >= DP_START_TIMEOUT_MS) {
-            enter(dp, DP_FAULT, now);
+            fail(dp, DP_NO_START, now);
         }
         break;
 
     case DP_ON:
-        if (pressed || now - dp->state_since >= DP_MAX_ON_MS) {
+        if (pressed || (dp->max_on_ms && now - dp->state_since >= dp->max_on_ms)) {
             enter(dp, DP_OFF, now);
         } else if (now - dp->ok_high_at >= DP_OK_LOST_MS) {
-            enter(dp, DP_FAULT, now);
+            fail(dp, DP_SUPPLY_LOST, now);
         }
         break;
 

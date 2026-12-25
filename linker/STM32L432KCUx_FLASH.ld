@@ -49,7 +49,8 @@ MEMORY
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 64K
   SRAM1    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 48K
   SRAM2    (xrw)    : ORIGIN = 0x2000C000,   LENGTH = 16K
-  ROM    (rx)    : ORIGIN = 0x08000000,   LENGTH = 256K
+  /* Overridden on the command line when the loader is used, see CMakeLists.txt */
+  ROM    (rx)    : ORIGIN = DEFINED(ROM_ORIGIN) ? ROM_ORIGIN : 0x08000000,   LENGTH = DEFINED(ROM_LENGTH) ? ROM_LENGTH : 256K
 }
 
 /* Sections */
