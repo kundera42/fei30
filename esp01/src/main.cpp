@@ -1,9 +1,11 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
-#include <WiFiUdp.h>
+#include <ESP8266WebServer.h>
 #include <EEPROM.h>
 #include <ArduinoJson.h>
 #include <time.h>
+
+#include "local_time.h"
 
 // Configuration
 #define EEPROM_SIZE 512
@@ -13,16 +15,20 @@
 #define MAGIC_VALUE 0xAA55
 #define CONFIG_ADDR 256
 
-// WiFi / config-AP credentials: DEFAULT_SSID, DEFAULT_PASS, AP_SSID, AP_PASS
-// Copy include/secrets.example.h to include/secrets.h (gitignored) and fill in.
-#include "secrets.h"
+#define TZ_ADDR 300
+#define TZ_SIZE 64
+#define SETUP_PASS_ADDR 364
+#define SETUP_PASS_LEN 10
 
-#define NTP_SERVER "pool.ntp.org"
-#define NTP_OFFSET 0  // UTC offset in seconds
-#define NTP_UPDATE_INTERVAL 3600000  // Update every hour (ms)
+// No WiFi names or passwords in this file or in the build: every module gets them at run time.
+
+#define NTP_SERVER "pool.ntp.org"  // re-synced every hour by the SDK
+#define DEFAULT_TZ "CET-1CEST,M3.5.0,M10.5.0/3"  // Netherlands, POSIX format
+
+#define CONNECT_TIMEOUT 20000     // ms per attempt to join the stored network
+#define RETRY_INTERVAL 60000      // ms between attempts while the setup network is up
 
 #define UART_BAUD 115200
-#define STATUS_INTERVAL 10000  // Send status every 10 seconds (default)
 
 // Binary time packet format for DMA
 #define SYNC_MARKER 0xAA55AA55
@@ -59,15 +65,35 @@ Config default_config = {MODE_JSON, 10};
 // Global variables
 String stored_ssid = "";
 String stored_pass = "";
+String setup_ssid = "";
+String setup_pass = "";
+String time_zone = DEFAULT_TZ;
 bool wifi_configured = false;
 bool wifi_connected = false;
 bool ap_mode = false;
-unsigned long last_ntp_update = 0;
+bool attempting = false;           // trying to join the stored network
+unsigned long attempt_at = 0;      // start of the last attempt, or moment the link was lost
+unsigned long restart_at = 0;      // 0 = no restart planned
 unsigned long last_status_send = 0;
 bool time_synced = false;
 Config current_config = {MODE_JSON, 10};
 
-WiFiUDP udp;
+ESP8266WebServer server(80);
+
+// Shown while the box is not on a network. The page has no secrets in it.
+const char SETUP_PAGE[] PROGMEM = R"html(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>FEI-30 setup</title><style>
+body{font:18px sans-serif;background:#111;color:#eee;max-width:22em;margin:2em auto;padding:0 1em}
+label{display:block;margin:1em 0}input,select,button{font:inherit;width:100%;box-sizing:border-box;padding:.6em;margin-top:.3em}
+button{background:#3c6;border:0}</style></head><body><h1>FEI-30 setup</h1><form method="post" action="/setup">
+<label>WiFi name<input name="ssid" maxlength="32" required autocapitalize="none"></label>
+<label>WiFi password<input name="pass" type="password" maxlength="63"></label>
+<label>Time zone<select name="tz"><option value="CET-1CEST,M3.5.0,M10.5.0/3">Netherlands, Germany, France</option>
+<option value="GMT0BST,M3.5.0/1,M10.5.0">United Kingdom</option>
+<option value="EET-2EEST,M3.5.0/3,M10.5.0/4">Finland, Greece</option>
+<option value="EST5EDT,M3.2.0,M11.1.0">US Eastern</option><option value="CST6CDT,M3.2.0,M11.1.0">US Central</option>
+<option value="PST8PDT,M3.2.0,M11.1.0">US Pacific</option><option value="UTC0">UTC</option></select></label>
+<button>Save</button></form></body></html>)html";
 
 void saveWiFiCredentials(const String& ssid, const String& pass) {
   EEPROM.write(MAGIC_ADDR, MAGIC_VALUE & 0xFF);
@@ -86,8 +112,8 @@ bool loadWiFiCredentials() {
     return false;
   }
 
-  char ssid[64] = {0};
-  char pass[64] = {0};
+  char ssid[65] = {0};
+  char pass[65] = {0};
 
   for (int i = 0; i < 64; i++) {
     ssid[i] = EEPROM.read(SSID_ADDR + i);
@@ -98,6 +124,65 @@ bool loadWiFiCredentials() {
   stored_pass = String(pass);
 
   return (stored_ssid.length() > 0);
+}
+
+bool validCredentials(const String& ssid, const String& pass) {
+  // WPA2 passwords have 8 to 63 characters; empty means an open network
+  return ssid.length() >= 1 && ssid.length() <= 32 &&
+         (pass.length() == 0 || (pass.length() >= 8 && pass.length() <= 63));
+}
+
+bool validTimeZone(const String& tz) {
+  if (tz.length() < 4 || tz.length() >= TZ_SIZE || !isAlpha(tz[0])) return false;
+  for (size_t i = 0; i < tz.length(); i++) {
+    if (!isAlphaNumeric(tz[i]) && !strchr("+-,./:<>", tz[i])) return false;
+  }
+  return true;
+}
+
+void saveTimeZone(const String& tz) {
+  for (unsigned i = 0; i < TZ_SIZE; i++) {
+    EEPROM.write(TZ_ADDR + i, i < tz.length() ? tz[i] : 0);
+  }
+  EEPROM.commit();
+  time_zone = tz;
+}
+
+void loadTimeZone() {
+  char tz[TZ_SIZE + 1] = {0};
+  for (int i = 0; i < TZ_SIZE; i++) {
+    tz[i] = EEPROM.read(TZ_ADDR + i);
+  }
+  if (validTimeZone(tz)) {
+    time_zone = tz;
+  }
+}
+
+/// @brief Setup network name and password. The password is random, made once per module, and kept in
+///        EEPROM. It is only sent over the serial link, so it can be put on a label.
+void loadSetupNetwork() {
+  static const char chars[] = "abcdefghjkmnpqrstuvwxyz23456789";  // no 0/o, 1/i/l
+  const int n = sizeof(chars) - 1;
+
+  char ssid[16];
+  snprintf(ssid, sizeof(ssid), "FEI30-%06X", ESP.getChipId());
+  setup_ssid = ssid;
+
+  char pass[SETUP_PASS_LEN + 1] = {0};
+  bool valid = true;
+  for (int i = 0; i < SETUP_PASS_LEN; i++) {
+    pass[i] = EEPROM.read(SETUP_PASS_ADDR + i);
+    valid = valid && pass[i] && strchr(chars, pass[i]);
+  }
+
+  if (!valid) {
+    for (int i = 0; i < SETUP_PASS_LEN; i++) {
+      pass[i] = chars[secureRandom(n)];
+      EEPROM.write(SETUP_PASS_ADDR + i, pass[i]);
+    }
+    EEPROM.commit();
+  }
+  setup_pass = pass;
 }
 
 void saveConfig() {
@@ -120,70 +205,115 @@ void loadConfig() {
   }
 }
 
+void sendStatus(const char* status) {
+  JsonDocument doc;
+  doc["status"] = status;
+  serializeJson(doc, Serial);
+  Serial.println();
+}
+
+void handleSetup() {
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  String tz = server.arg("tz");
+
+  if (!validCredentials(ssid, pass) || !validTimeZone(tz)) {
+    server.send(400, "text/plain", "Check the name and password. A WiFi password has at least 8 characters.");
+    return;
+  }
+
+  saveWiFiCredentials(ssid, pass);
+  saveTimeZone(tz);
+  server.send(200, "text/plain", "Saved. The box now joins your WiFi. If that fails, its setup network comes back.");
+  sendStatus("credentials_saved");
+  restart_at = millis() + 1500;  // leaves time to send the answer
+}
+
+/// @brief Try to join the stored network, without waiting for the result
+void beginStation() {
+  WiFi.mode(ap_mode ? WIFI_AP_STA : WIFI_STA);
+  WiFi.begin(stored_ssid.c_str(), stored_pass.c_str());
+  attempting = true;
+  attempt_at = millis();
+}
+
 void startAPMode() {
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.mode(wifi_configured ? WIFI_AP_STA : WIFI_AP);
+  WiFi.softAP(setup_ssid.c_str(), setup_pass.c_str());
+  server.begin();
   ap_mode = true;
 
   JsonDocument doc;
   doc["status"] = "ap_mode";
-  doc["ssid"] = AP_SSID;
+  doc["ssid"] = setup_ssid;
+  doc["pass"] = setup_pass;
   doc["ip"] = WiFi.softAPIP().toString();
   serializeJson(doc, Serial);
   Serial.println();
 }
 
-bool connectWiFi(const String& ssid, const String& pass) {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid.c_str(), pass.c_str());
-
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-    delay(500);
-    attempts++;
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    wifi_connected = true;
-
-    JsonDocument doc;
-    doc["status"] = "connected";
-    doc["ssid"] = ssid;
-    doc["ip"] = WiFi.localIP().toString();
-    doc["rssi"] = WiFi.RSSI();
-    serializeJson(doc, Serial);
-    Serial.println();
-
-    return true;
-  }
-
-  JsonDocument doc;
-  doc["status"] = "connect_failed";
-  doc["ssid"] = ssid;
-  serializeJson(doc, Serial);
-  Serial.println();
-
-  return false;
+void stopAPMode() {
+  server.stop();
+  WiFi.softAPdisconnect(true);
+  ap_mode = false;
 }
 
-void setupNTP() {
-  configTime(NTP_OFFSET, 0, NTP_SERVER);
-
-  // Wait for time sync (with timeout)
-  int attempts = 0;
-  while (time(nullptr) < 100000 && attempts < 20) {
-    delay(500);
-    attempts++;
+/// @brief Keeps the WiFi link up. If the stored network can't be reached, opens the setup network and
+///        keeps trying in the background, so a slow router needs no restart of the box.
+void handleNetwork() {
+  if (ap_mode) {
+    server.handleClient();
   }
 
-  if (time(nullptr) > 100000) {
-    time_synced = true;
+  bool up = WiFi.status() == WL_CONNECTED;
 
-    JsonDocument doc;
-    doc["status"] = "ntp_synced";
-    doc["server"] = NTP_SERVER;
-    serializeJson(doc, Serial);
-    Serial.println();
+  if (up) {
+    if (!wifi_connected) {
+      wifi_connected = true;
+      attempting = false;
+      if (ap_mode) stopAPMode();
+
+      JsonDocument doc;
+      doc["status"] = "connected";
+      doc["ssid"] = stored_ssid;
+      doc["ip"] = WiFi.localIP().toString();
+      doc["rssi"] = WiFi.RSSI();
+      serializeJson(doc, Serial);
+      Serial.println();
+
+      configTime(time_zone.c_str(), NTP_SERVER);
+    }
+    return;
+  }
+
+  if (wifi_connected) {
+    // The SDK reconnects by itself; the setup network opens if that takes too long
+    wifi_connected = false;
+    attempting = true;
+    attempt_at = millis();
+    sendStatus("disconnected");
+  }
+
+  if (!wifi_configured) return;
+
+  unsigned long elapsed = millis() - attempt_at;
+  bool in_use = ap_mode && WiFi.softAPgetStationNum() > 0;
+
+  if (attempting && (elapsed > CONNECT_TIMEOUT || in_use)) {
+    // Stop scanning: it makes the setup network drop out while someone is typing
+    WiFi.disconnect();
+    attempting = false;
+    attempt_at = millis();
+    if (!ap_mode) {
+      JsonDocument doc;
+      doc["status"] = "connect_failed";
+      doc["ssid"] = stored_ssid;
+      serializeJson(doc, Serial);
+      Serial.println();
+      startAPMode();
+    }
+  } else if (!attempting && elapsed > RETRY_INTERVAL && !in_use) {
+    beginStation();
   }
 }
 
@@ -243,6 +373,7 @@ void sendJsonTimeData() {
   doc["hour"] = timeinfo->tm_hour;
   doc["minute"] = timeinfo->tm_min;
   doc["second"] = timeinfo->tm_sec;
+  doc["offset"] = utcOffsetMinutes(now);  // minutes from UTC to local time
 
   serializeJson(doc, Serial);
   Serial.println();
@@ -300,7 +431,12 @@ void handleSerialCommand()
       const char* ssid = doc["ssid"];
       const char* pass = doc["pass"];
 
-      if (ssid && pass) {
+      if (ssid && pass && !validCredentials(ssid, pass)) {
+        JsonDocument resp;
+        resp["error"] = "invalid_ssid_or_pass";
+        serializeJson(resp, Serial);
+        Serial.println();
+      } else if (ssid && pass) {
         saveWiFiCredentials(String(ssid), String(pass));
 
         JsonDocument resp;
@@ -317,6 +453,20 @@ void handleSerialCommand()
         serializeJson(resp, Serial);
         Serial.println();
       }
+    }
+    else if (strcmp(cmd, "set_tz") == 0) {
+      const char* tz = doc["tz"];
+      JsonDocument resp;
+      if (tz && validTimeZone(tz)) {
+        saveTimeZone(tz);
+        setTZ(time_zone.c_str());
+        resp["status"] = "tz_updated";
+        resp["tz"] = time_zone;
+      } else {
+        resp["error"] = "invalid_tz";
+      }
+      serializeJson(resp, Serial);
+      Serial.println();
     }
     else if (strcmp(cmd, "get_time") == 0) {
       sendTimeData();
@@ -400,6 +550,7 @@ void handleSerialCommand()
       resp["tx_mode_name"] = (current_config.tx_mode == MODE_JSON) ? "json" :
                              (current_config.tx_mode == MODE_BINARY) ? "binary" : "both";
       resp["sync_interval"] = current_config.sync_interval;
+      resp["tz"] = time_zone;
       serializeJson(resp, Serial);
       Serial.println();
     }
@@ -424,29 +575,24 @@ void setup() {
 
   JsonDocument doc;
   doc["status"] = "boot";
-  doc["version"] = "2.0";
+  doc["version"] = "2.1";
   doc["tx_mode"] = (current_config.tx_mode == MODE_JSON) ? "json" :
                    (current_config.tx_mode == MODE_BINARY) ? "binary" : "both";
   doc["sync_interval"] = current_config.sync_interval;
   serializeJson(doc, Serial);
   Serial.println();
 
+  WiFi.persistent(false);  // our EEPROM is the only place that holds the credentials
+  loadTimeZone();
+  setTZ(time_zone.c_str());
+  loadSetupNetwork();
+
+  server.on("/", HTTP_GET, []() { server.send_P(200, PSTR("text/html"), SETUP_PAGE); });
+  server.on("/setup", HTTP_POST, handleSetup);
+
   wifi_configured = loadWiFiCredentials();
-
-  // If no credentials in EEPROM, try default credentials
-  if (!wifi_configured) {
-    stored_ssid = DEFAULT_SSID;
-    stored_pass = DEFAULT_PASS;
-    wifi_configured = true;
-  }
-
   if (wifi_configured) {
-    if (connectWiFi(stored_ssid, stored_pass)) {
-      setupNTP();
-      last_ntp_update = millis();
-    } else {
-      startAPMode();
-    }
+    beginStation();
   } else {
     startAPMode();
   }
@@ -456,20 +602,27 @@ void setup() {
 
 void loop() {
   handleSerialCommand();
+  handleNetwork();
 
-  if (wifi_connected) {
-    // Periodic NTP update
-    if (millis() - last_ntp_update > NTP_UPDATE_INTERVAL) {
-      setupNTP();
-      last_ntp_update = millis();
-    }
+  if (!time_synced && time(nullptr) > 1700000000) {
+    time_synced = true;
 
-    // Periodic time broadcast (using configurable interval)
-    unsigned long sync_interval_ms = (unsigned long)current_config.sync_interval * 1000UL;
-    if (time_synced && millis() - last_status_send > sync_interval_ms) {
-      sendTimeData();
-      last_status_send = millis();
-    }
+    JsonDocument doc;
+    doc["status"] = "ntp_synced";
+    doc["server"] = NTP_SERVER;
+    serializeJson(doc, Serial);
+    Serial.println();
+  }
+
+  // Periodic time broadcast. Goes on without WiFi, so the STM32 also hears about daylight saving then.
+  unsigned long sync_interval_ms = (unsigned long)current_config.sync_interval * 1000UL;
+  if (time_synced && millis() - last_status_send > sync_interval_ms) {
+    sendTimeData();
+    last_status_send = millis();
+  }
+
+  if (restart_at && (long)(millis() - restart_at) >= 0) {
+    ESP.restart();
   }
 
   yield();

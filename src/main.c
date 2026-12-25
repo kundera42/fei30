@@ -1,4 +1,5 @@
 #include "stm32l4xx_hal.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -6,6 +7,9 @@
 #include "spi_bitbang_master.h"
 #include "rtc_manager.h"
 #include "bmp180.h"
+#if POWER_BOARD
+#include "display_power.h"
+#endif
 
 #define M_PI 3.14159265358979323846
 
@@ -15,34 +19,40 @@
 #define OUT_PIN     GPIO_PIN_8   // PA8
 #define ESP_RX_BUF_LEN 256
 
+// Watchdog: LSI (about 32 kHz) / 32, so the timeout is about 2 s
+#define WATCHDOG_RELOAD 2000u
+
+#if POWER_BOARD
+// Signals to the external power board and the front button. Pull-downs on the power board keep the
+// display off while these pins float (reset, no firmware).
+#define DISP_EN_PORT     GPIOB
+#define DISP_EN_PIN      GPIO_PIN_0   // Nucleo D3, high = display supplies on
+#define DISP_OK_PORT     GPIOB
+#define DISP_OK_PIN      GPIO_PIN_1   // Nucleo D6, high = +12 V and -12 V are on
+#define DISP_FAULT_PORT  GPIOA
+#define DISP_FAULT_PIN   GPIO_PIN_12  // Nucleo D2, high = red light
+#define DISP_BUTTON_PORT GPIOB
+#define DISP_BUTTON_PIN  GPIO_PIN_5   // Nucleo D11, button to 0 V
+
+static display_power_t display_power;
+#endif
+
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 I2C_HandleTypeDef hi2c3;
 DMA_HandleTypeDef hdma_usart1_rx;
 DMA_HandleTypeDef hdma_usart2_tx;
 
-typedef struct {
-    uint32_t epoch;
-    uint16_t year;
-    uint8_t month;
-    uint8_t day;
-    uint8_t hour;
-    uint8_t minute;
-    uint8_t second;
-    uint8_t valid;
-} EspTime;
-
-static volatile EspTime esp_time;
 static char esp_rx_line[ESP_RX_BUF_LEN];
 static volatile uint8_t uart_rx_busy = 0;
 static char echo_buffer[ESP_RX_BUF_LEN + 1];  // +1 for newline
 static volatile uint8_t echo_busy = 0;
 
 // Periodic status (RTC time + BMP180 reading) transmission buffer
-static char status_tx_buffer[128];
+static char status_tx_buffer[160];
 static volatile uint8_t status_tx_busy = 0;
 
-int testcounter = 0;
+static const char *reset_cause = "";
 
 // Character matrices for aircraft display digits 0-9
 static const uint8_t digit_patterns[10][6][3] = {
@@ -171,12 +181,17 @@ static void echo_line_usart2(const char *line);
 static void send_status_usart2(void);
 static void draw_line(int8_t x0, int8_t y0, int8_t x1, int8_t y1, uint8_t character);
 static void draw_clock_hands(uint8_t hour, uint8_t minute);
+static void watchdog_start(void);
+static const char *read_reset_cause(void);
+static bool display_update(void);
 void Error_Handler(void);
 
 int main(void)
 {
     HAL_Init();
-    SystemClock_Config();
+    reset_cause = read_reset_cause();
+    SystemClock_Config();   // can wait seconds for the crystal, so before the watchdog
+    watchdog_start();
     rtc_init();
     MX_GPIO_Init();
     MX_DMA_Init();
@@ -190,14 +205,17 @@ int main(void)
     static int8_t posx, posy;
     static uint32_t blink_counter = 0;
     static float circle_angle = 0.0f;
-    static uint32_t anim_counter = 0;
-    static uint8_t sim_hour = 2;
-    static uint8_t sim_minute = 10;
     static uint32_t last_rtc_send_tick = 0;
 
     while (1)
     {
+        IWDG->KR = 0xAAAA;  // the only place that feeds the watchdog
         bmp180_poll();
+
+        // Reception stops if a restart fails in the interrupt; pick it up again here
+        if (huart1.RxState == HAL_UART_STATE_READY) {
+            start_uart_rx();
+        }
 
         // Send RTC time and sensor reading every 1000ms (1 second)
         uint32_t current_tick = HAL_GetTick();
@@ -206,23 +224,14 @@ int main(void)
             last_rtc_send_tick = current_tick;
         }
 
-        // Extract hour and minute from ESP time
-        uint8_t hour = esp_time.valid ? esp_time.hour : 0;
-        uint8_t minute = esp_time.valid ? esp_time.minute : 0;
-
-        // Animate clock hands for testing
-        anim_counter++;
-        if (anim_counter >= 20) {  // Update every ~50 frames
-            anim_counter = 0;
-            sim_minute++;
-            if (sim_minute >= 60) {
-                sim_minute = 0;
-                sim_hour++;
-                if (sim_hour >= 12) {
-                    sim_hour = 0;
-                }
-            }
+        if (!display_update()) {
+            continue;   // display is off, nothing to draw
         }
+
+        // Local time; unknown until the ESP-01 has sent the time once
+        uint8_t hour = 0;
+        uint8_t minute = 0;
+        bool time_known = rtc_get_local(&hour, &minute) == 0;
 
         // Calculate individual digits
         uint8_t hour_tens = (hour / 10);
@@ -309,8 +318,9 @@ int main(void)
             bitbang_character(digit_char, hour_y, hour_x);
         }
 
-        // Draw clock hands using pixel character 0xD5 (animated for testing)
-        draw_clock_hands(sim_hour, sim_minute);
+        if (time_known) {
+            draw_clock_hands(hour, minute);
+        }
 
         bitbang_character(0xE2, 0,0);
         // Circular motion - character moves in a circle around the display
@@ -354,6 +364,80 @@ static void MX_GPIO_Init(void)
     gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_HIGH;
     HAL_GPIO_Init(GPIOA, &gpio);
+
+#if POWER_BOARD
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    // Low before they become outputs, so the display can't flash on
+    HAL_GPIO_WritePin(DISP_EN_PORT, DISP_EN_PIN, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(DISP_FAULT_PORT, DISP_FAULT_PIN, GPIO_PIN_RESET);
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Pin = DISP_EN_PIN;
+    HAL_GPIO_Init(DISP_EN_PORT, &gpio);
+    gpio.Pin = DISP_FAULT_PIN;
+    HAL_GPIO_Init(DISP_FAULT_PORT, &gpio);
+
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_PULLDOWN;  // a broken wire reads as "not OK"
+    gpio.Pin = DISP_OK_PIN;
+    HAL_GPIO_Init(DISP_OK_PORT, &gpio);
+    gpio.Pull = GPIO_PULLUP;
+    gpio.Pin = DISP_BUTTON_PIN;
+    HAL_GPIO_Init(DISP_BUTTON_PORT, &gpio);
+
+    HAL_Delay(1);  // let the button pull-up settle
+    dp_init(&display_power, HAL_GetTick(),
+            HAL_GPIO_ReadPin(DISP_BUTTON_PORT, DISP_BUTTON_PIN) == GPIO_PIN_RESET);
+#endif
+}
+
+/**
+ * @brief Apply the display supply rules.
+ * @return true if the display is powered and may be drawn on. Without the power board: always.
+ */
+static bool display_update(void)
+{
+#if POWER_BOARD
+    dp_step(&display_power, HAL_GetTick(),
+            HAL_GPIO_ReadPin(DISP_BUTTON_PORT, DISP_BUTTON_PIN) == GPIO_PIN_RESET,
+            HAL_GPIO_ReadPin(DISP_OK_PORT, DISP_OK_PIN) == GPIO_PIN_SET);
+
+    HAL_GPIO_WritePin(DISP_EN_PORT, DISP_EN_PIN, dp_enable(&display_power) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(DISP_FAULT_PORT, DISP_FAULT_PIN,
+                      display_power.state == DP_FAULT ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    if (display_power.state != DP_ON) {
+        // Don't drive the inputs of an unpowered display
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_10 | GPIO_PIN_11, GPIO_PIN_RESET);
+        return false;
+    }
+#endif
+    return true;
+}
+
+static void watchdog_start(void)
+{
+    __HAL_DBGMCU_FREEZE_IWDG();  // don't reset while a debugger has the CPU halted
+    IWDG->KR = 0xCCCC;           // start
+    IWDG->KR = 0x5555;           // unlock PR and RLR
+    IWDG->PR = IWDG_PR_PR_1 | IWDG_PR_PR_0;  // LSI / 32
+    IWDG->RLR = WATCHDOG_RELOAD;
+    while (IWDG->SR != 0) {
+    }
+    IWDG->KR = 0xAAAA;
+}
+
+// Reads and clears the reset flags. The reset pin flag is set for every cause, so it comes last.
+static const char *read_reset_cause(void)
+{
+    uint32_t csr = RCC->CSR;
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+
+    if (csr & RCC_CSR_IWDGRSTF) return "watchdog";
+    if (csr & RCC_CSR_SFTRSTF)  return "software";
+    if (csr & RCC_CSR_BORRSTF)  return "power";
+    if (csr & RCC_CSR_PINRSTF)  return "reset pin";
+    return "other";
 }
 
 static void MX_DMA_Init(void)
@@ -505,10 +589,12 @@ static void start_uart_rx(void)
 {
     // Use DMA with idle line detection - receives until line goes idle (message complete)
     HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, (uint8_t *)esp_rx_line, ESP_RX_BUF_LEN);
-    if (status != HAL_OK) {
-        // Flash error 
-        Error_Handler();
+    if (status == HAL_OK) {
+        // HAL enables the half-transfer interrupt on every start. A time line is about as long as half
+        // the buffer, so that interrupt would hand us a line that is cut off.
+        __HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT);
     }
+    // On failure the main loop tries again
 }
 
 static int parse_int_field(const char *line, const char *key, int *out)
@@ -559,23 +645,15 @@ static void process_line(const char *line)
         parse_int_field(line, "\"minute\"", &minute) &&
         parse_int_field(line, "\"second\"", &second)) {
 
-        // Update esp_time for backward compatibility
-        EspTime t = {
-            .epoch = (uint32_t)epoch,
-            .year = (uint16_t)year,
-            .month = (uint8_t)month,
-            .day = (uint8_t)day,
-            .hour = (uint8_t)hour,
-            .minute = (uint8_t)minute,
-            .second = (uint8_t)second,
-            .valid = 1
-        };
-        esp_time = t;
-
         // Sync RTC with NTP time
-        rtc_sync_from_esp((uint16_t)year, (uint8_t)month, (uint8_t)day,
-                         (uint8_t)hour, (uint8_t)minute, (uint8_t)second,
-                         (uint32_t)epoch);
+        if (rtc_sync_from_esp((uint16_t)year, (uint8_t)month, (uint8_t)day,
+                              (uint8_t)hour, (uint8_t)minute, (uint8_t)second,
+                              (uint32_t)epoch) == 0) {
+            // Minutes from UTC to local time. ESP-01 firmware before 2.1 doesn't send it: show UTC.
+            int offset = 0;
+            parse_int_field(line, "\"offset\"", &offset);
+            rtc_set_utc_offset(offset);
+        }
     }
 }
 
@@ -607,10 +685,22 @@ static void send_status_usart2(void)
     }
 
     int len = 0;
+    if (reset_cause) {
+        // Once after every start
+        len = snprintf(status_tx_buffer, sizeof(status_tx_buffer), "RESET: %s\n", reset_cause);
+        reset_cause = NULL;
+    }
+
+#if POWER_BOARD
+    static const char *const state_names[] = {"off", "starting", "on", "fault"};
+    len += snprintf(status_tx_buffer + len, sizeof(status_tx_buffer) - len,
+                    "DISPLAY: %s\n", state_names[display_power.state]);
+#endif
+
     rtc_time_t current_time;
     if (rtc_get_time(&current_time) == 0) {
         // Format RTC time: "RTC: 2025-12-26 14:30:45\n"
-        len = snprintf(status_tx_buffer, sizeof(status_tx_buffer),
+        len += snprintf(status_tx_buffer + len, sizeof(status_tx_buffer) - len,
                        "RTC: %04u-%02u-%02u %02u:%02u:%02u\n",
                        current_time.year, current_time.month, current_time.day,
                        current_time.hour, current_time.minute, current_time.second);
@@ -663,7 +753,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
     }
 
     // Restart DMA reception for next message
-    HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, (uint8_t *)esp_rx_line, ESP_RX_BUF_LEN);
+    start_uart_rx();
 
     uart_rx_busy = 0;
 }
@@ -840,12 +930,14 @@ static void draw_clock_hands(uint8_t hour, uint8_t minute)
     draw_line(0, 0, hour_x, hour_y, 0xD5);
 }
 
+// Also called by the CPU fault handlers. Restarting is safe: the display supplies start off.
 void Error_Handler(void)
 {
     __disable_irq();
-    while (1)
-    {
-    }
+#if POWER_BOARD
+    DISP_EN_PORT->BSRR = (uint32_t)DISP_EN_PIN << 16;  // off now, without relying on the HAL
+#endif
+    NVIC_SystemReset();
 }
 
 #ifdef USE_FULL_ASSERT

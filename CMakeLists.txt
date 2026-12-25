@@ -11,6 +11,10 @@ set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -x assembler-with-cpp")
 set(STM32_HAL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/extern/stm32_hal CACHE PATH "Path to STM32 HAL")
 set(LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/linker/STM32L432KCUx_FLASH.ld CACHE FILEPATH "Linker script")
 
+# ON for a box with the Mean Well power board: switches the display supplies and watches their OK signal.
+# OFF for a display that is always powered; there is no OK signal then.
+option(POWER_BOARD "Control the display supplies through the power board" OFF)
+
 if(NOT EXISTS ${STM32_HAL_ROOT})
     message(FATAL_ERROR "STM32 HAL directory not found at ${STM32_HAL_ROOT}")
 endif()
@@ -48,6 +52,7 @@ set(PROJECT_SOURCES
     src/main.c
     src/rtc_manager.c
     src/bmp180.c
+    src/display_power.c
     src/stm32l4xx_it.c
     src/system_stm32l4xx.c
     startup/startup_stm32l432xx.s
@@ -72,6 +77,7 @@ target_compile_definitions(${PROJECT_NAME}
     PRIVATE
         USE_HAL_DRIVER
         STM32L432xx
+        POWER_BOARD=$<BOOL:${POWER_BOARD}>
 )
 
 target_compile_options(${PROJECT_NAME}

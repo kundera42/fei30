@@ -45,6 +45,10 @@ This manual is for whoever builds, changes or debugs the firmware. For operating
 | PB7 | D4 | ← ESP-01 TX | USART1_RX, DMA1 Ch5 | ESP link |
 | PA7 | A6 | BMP180 SCL | I2C3_SCL (AF4, open-drain) | `bmp180.c` |
 | PB4 | D12 | BMP180 SDA | I2C3_SDA (AF4, open-drain) | `bmp180.c` |
+| PB0 | D3 | Display supplies on (EN), `POWER_BOARD` only | GPIO out | `display_power.c`, `main.c` |
+| PB1 | D6 | Supplies OK, `POWER_BOARD` only | GPIO in, pull-down | `display_power.c`, `main.c` |
+| PA12 | D2 | Fault light, `POWER_BOARD` only | GPIO out | `main.c` |
+| PB5 | D11 | Front button to 0 V, `POWER_BOARD` only | GPIO in, pull-up | `display_power.c`, `main.c` |
 | PA10 | D0 | Display DATA | GPIO bit-bang | `spi_bitbang_master.h` |
 | PA11 | D10 | Display CLOCK | GPIO bit-bang | `spi_bitbang_master.h` |
 | PA8 | D9 | Debug output, toggles on each ESP-01 message | GPIO | `main.c` |
@@ -72,6 +76,7 @@ Pin constraints worth knowing before moving anything:
 src/main.c                 init, super-loop, ESP-01 line parser, status output, clock face drawing
 src/rtc_manager.[ch]       RTC on LSE, NTP sync from ESP-01
 src/bmp180.[ch]            BMP180 temperature/pressure driver (non-blocking)
+src/display_power.[ch]     rules for switching the display supplies (no hardware access)
 src/spi_bitbang_master.h   display protocol on PA10/PA11
 src/stm32l4xx_it.c         interrupt handlers
 config/                    stm32l4xx_hal_conf.h, stm32l4xx_it.h
@@ -79,6 +84,7 @@ startup/, linker/          startup code and linker script
 extern/stm32_hal/          vendored HAL + CMSIS (see §6)
 esp01/                     ESP-01 firmware (PlatformIO)
 tools/esp_bridge/          USART bridge firmware + upload script for the ESP-01
+tests/                     tests that run on the PC
 cmake/                     toolchain file, clear_pempty.cmake
 ```
 
@@ -93,9 +99,7 @@ cmake/                     toolchain file, clear_pempty.cmake
    and accept the ST-LINK driver prompt. Add
    `C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin` to `PATH`.
 4. **Optional, for the ESP-01:** PlatformIO (found automatically under `%USERPROFILE%\.platformio`) and
-   Python 3 (the `esptool-venv` target creates its own virtualenv). Copy
-   `esp01/include/secrets.example.h` to `esp01/include/secrets.h` (gitignored) and fill in the WiFi
-   credentials.
+   Python 3 (the `esptool-venv` target creates its own virtualenv).
 
 Open a new terminal and check that `arm-none-eabi-gcc --version`, `cmake --version`, `ninja --version` and
 `STM32_Programmer_CLI --version` all work. No submodules or other one-time steps are needed: the HAL is in
@@ -112,6 +116,15 @@ Configure once:
 
 ```
 cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-arm-none-eabi.cmake
+```
+
+Add `-DPOWER_BOARD=ON` for a box with the Mean Well power board. The default is `OFF`, for a display that is
+always powered: without the board there is no OK signal, and the display would never be drawn.
+
+Tests on the PC, with any C/C++ compiler (Linux or WSL):
+
+```
+cmake -S tests -B build/tests && cmake --build build/tests && ctest --test-dir build/tests --output-on-failure
 ```
 
 | Target | What it does |
@@ -135,25 +148,29 @@ The vendored HAL must keep its CRLF line endings. If `git status` shows HAL file
 
 ### 5.1 Start-up
 
-`main()` runs `HAL_Init` → `SystemClock_Config` → `rtc_init` → GPIO → DMA → USART1 → USART2 → I2C3 →
+`main()` runs `HAL_Init` → `SystemClock_Config` → watchdog → `rtc_init` → GPIO → DMA → USART1 → USART2 → I2C3 →
 `bmp180_init` → start USART1 DMA reception, then enters the super-loop.
 
 ### 5.2 Super-loop
 
 The loop never blocks, because the display has to be refreshed continuously. Each pass:
 
+0. Feeds the watchdog (about 2 s). Nothing else may feed it.
 1. `bmp180_poll()`: advances the sensor state machine, at most one short I2C transfer.
 2. Every 1000 ms: `send_status_usart2()` sends the RTC time and the latest BMP180 reading to the VCP in one
    DMA transfer.
-3. Draws the clock face (hour markers and hands) through `bitbang_character()`.
+3. With `POWER_BOARD`: `display_update()` applies the supply rules; the rest is skipped while the display is off.
+4. Draws the clock face (hour markers and hands) through `bitbang_character()`.
 
 Rule for new code: **no `HAL_Delay()` or busy-waits in the loop.** Wait with `HAL_GetTick()` and a state
 machine, the way `bmp180.c` does.
 
+`Error_Handler()` and the CPU fault handlers switch the display supplies off and restart the chip.
+
 ### 5.3 Interrupt context
 
 - `HAL_UARTEx_RxEventCallback` (USART1): terminates the received line, parses `{"type":"time",...}`,
-  updates `esp_time`, calls `rtc_sync_from_esp()`, echoes the line to USART2 and restarts reception.
+  calls `rtc_sync_from_esp()`, echoes the line to USART2 and restarts reception.
 - `HAL_UART_TxCpltCallback` / `HAL_UART_ErrorCallback` (USART2): clear `echo_busy` and `status_tx_busy`.
 
 USART2 has two writers (the echo from the ISR and the status line from the loop). The busy flags keep a
@@ -164,6 +181,12 @@ busy.
 
 **RTC manager** (`rtc_manager.h`): `rtc_init`, `rtc_get_time`, `rtc_set_time`, `rtc_sync_from_esp`,
 `rtc_get_status`. Design in `docs/timesync-design.md`.
+
+Local time is UTC plus an offset in minutes that the ESP-01 sends and `RTC_BKP_DR1` keeps across resets.
+
+**Display power** (`display_power.h`): off → starting → on, or fault. Off after every reset, fault if OK is
+not high within 1 s or is low for 20 ms, no automatic retry, off after 2 hours. EN must drop when OK drops:
+that is the only cover for a failed -12 V switch on the power board.
 
 **BMP180** (`bmp180.h`):
 
@@ -253,11 +276,11 @@ References:
 - [ST Community: Intermittent break at 0x1fff51f4 (flash loaders not clearing PEMPTY)](https://community.st.com/stm32cubeide-mcus-28/intermittent-break-at-address-0x1fff51f4-with-no-debug-34748)
 - [ST Community: Bootloader invocation every other debug session (STM32L431)](https://community.st.com/t5/stm32-mcus-products/bizarre-bootloader-invocation-every-other-debug-session/td-p/829749)
 
-### 7.2 RTC restarts at 2025-01-01 after flashing
+### 7.2 RTC restarted at 2025-01-01 after every reset (fixed 2026-12-25)
 
-After a reflash the RTC shows `2025-01-01 00:00:00` until the next ESP-01 time message, up to 10 s later.
-The cause has not been investigated yet. `rtc_init()` writes the default time when the init flag in
-`RTC_BKP_DR0` is missing.
+`rtc_init()` read the init flag in `RTC_BKP_DR0` before the HAL handle had its register address, so it never
+found the flag and always wrote the default time. The time now survives a reset. After a power cycle it still
+starts at 2025-01-01, because the Nucleo has no backup battery.
 
 ### 7.3 esptool cannot talk to the ESP-01 directly on the VCP
 
@@ -268,6 +291,8 @@ esptool loses bytes on the ST-LINK VCP; `tools/esp_bridge/flash_esp01.py` works 
 
 | Date | Change |
 |---|---|
+| 2026-12-25 | Watchdog, restart on errors, display supply control (`POWER_BOARD`), clock hands show local time, RTC survives a reset |
+| 2026-12-25 | ESP-01 2.1: no built-in WiFi login, setup page, retries in the background, time zone |
 | 2026-10-03 | BMP180 (HW-706 breakout) on I2C3, readings in the 1 Hz VCP status line; I2C HAL v1.13.6 vendored |
 | 2026-10-03 | PEMPTY root cause documented; `clear_pempty.cmake` reads before writing |
 | 2026-10-03 | ESP-01 firmware brought into the repo with one-command flashing |

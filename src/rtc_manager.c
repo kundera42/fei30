@@ -19,6 +19,11 @@ static rtc_status_t rtc_status = {
 #define RTC_INIT_FLAG_REGISTER RTC_BKP_DR0
 #define RTC_INIT_MAGIC_VALUE   0x32F2  // Random magic value
 
+// Backup register with the UTC offset in minutes. The magic in the upper half also marks that the
+// time has been set from the network since power-up, so the clock survives a watchdog reset.
+#define RTC_OFFSET_REGISTER    RTC_BKP_DR1
+#define RTC_OFFSET_MAGIC       0x5A1C0000u
+
 // Helper function to convert decimal to BCD
 static uint8_t dec_to_bcd(uint8_t val)
 {
@@ -72,6 +77,10 @@ static uint32_t rtc_time_to_epoch(const rtc_time_t *time)
 
 int rtc_init(void)
 {
+    // The HAL needs the instance before the first register access. Without it the flag below was never
+    // found and the clock restarted at 2025-01-01 on every reset.
+    hrtc.Instance = RTC;
+
     // Check if RTC was already initialized (survives reset with VBAT)
     if (HAL_RTCEx_BKUPRead(&hrtc, RTC_INIT_FLAG_REGISTER) == RTC_INIT_MAGIC_VALUE) {
         // RTC already initialized, just reinit the handle
@@ -213,8 +222,8 @@ int rtc_sync_from_esp(uint16_t ntp_year, uint8_t ntp_month, uint8_t ntp_day,
     int32_t delta = (int32_t)(ntp_epoch - current_epoch);
 
     // Error check: time going backwards
-    if (delta < -10) {
-        // NTP time is more than 10 seconds behind RTC, suspicious
+    if (rtc_status.synced && delta < -10) {
+        // NTP time is more than 10 seconds behind an RTC that was set from NTP, suspicious
         return -1;
     }
 
@@ -274,6 +283,28 @@ int rtc_sync_from_esp(uint16_t ntp_year, uint8_t ntp_month, uint8_t ntp_day,
         rtc_status.next_sync_time = ntp_epoch + rtc_status.sync_interval;
     }
 
+    return 0;
+}
+
+void rtc_set_utc_offset(int minutes)
+{
+    if (minutes < -12 * 60 || minutes > 14 * 60) {
+        return;
+    }
+    HAL_RTCEx_BKUPWrite(&hrtc, RTC_OFFSET_REGISTER, RTC_OFFSET_MAGIC | (uint16_t)(int16_t)minutes);
+}
+
+int rtc_get_local(uint8_t *hour, uint8_t *minute)
+{
+    uint32_t reg = HAL_RTCEx_BKUPRead(&hrtc, RTC_OFFSET_REGISTER);
+    rtc_time_t t;
+    if ((reg & 0xFFFF0000u) != RTC_OFFSET_MAGIC || rtc_get_time(&t) != 0) {
+        return -1;
+    }
+
+    int m = (t.hour * 60 + t.minute + (int16_t)(reg & 0xFFFFu) + 24 * 60) % (24 * 60);
+    *hour = (uint8_t)(m / 60);
+    *minute = (uint8_t)(m % 60);
     return 0;
 }
 
