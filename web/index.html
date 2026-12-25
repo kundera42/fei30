@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FE130 display</title>
+<style>
+:root{color-scheme:dark;--panel:#3d4447;--deep:#2c3235;--line:#5b6468;--ink:#f3f4ef;--soft:#c3c9c8;--red:#ff7a52;--lamp:#8fe08a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--panel);color:var(--ink);font:16px/1.5 "Helvetica Neue",Helvetica,Arial,sans-serif;overflow-x:clip}
+main{max-width:1080px;margin:auto;padding:20px 16px 48px;display:grid;gap:28px 44px}
+@media(min-width:860px){main{grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start}.left{position:sticky;top:20px}}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+h1{font-size:32px;line-height:1.05;margin:0}
+h2{font-size:20px;margin:0 0 10px}
+p{margin:0 0 10px;color:var(--soft)}
+#lamp{display:inline-block;width:12px;height:12px;border-radius:50%;background:#14181a;border:1px solid #14181a;margin-right:8px}
+#lamp.on{background:var(--lamp)}#lamp.bad{background:var(--red)}
+#status{color:var(--ink);margin:4px 0 0}
+.bezel{background:linear-gradient(160deg,#23282a,#15191b);border-radius:28px;padding:6%;max-width:520px;margin:auto;position:relative}
+.bezel i{position:absolute;width:16px;height:16px;border-radius:50%;background:#50585b;box-shadow:inset 0 1px 1px #8d9698}
+.bezel i::after{content:"";position:absolute;left:3px;right:3px;top:7px;height:2px;background:#1b1f21;transform:rotate(35deg)}
+.bezel i:nth-of-type(1){left:14px;top:14px}.bezel i:nth-of-type(2){right:14px;top:14px}
+.bezel i:nth-of-type(3){left:14px;bottom:14px}.bezel i:nth-of-type(4){right:14px;bottom:14px}
+canvas{display:block;width:100%;aspect-ratio:1;border-radius:50%;background:#06130b;box-shadow:0 0 0 6px #0c0f10,0 0 0 8px #444c4f}
+button,select,input{font:inherit;color:inherit;min-height:44px;border-radius:6px;border:1px solid var(--line);background:var(--deep);padding:8px 14px;max-width:100%}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#power{min-width:110px;font-weight:700;background:var(--ink);color:#1d2224;border-color:var(--ink)}
+#scenes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#scenes button{text-align:left}#scenes [aria-pressed=true]{background:var(--ink);color:#1d2224;border-color:var(--ink);font-weight:700}
+section{border-top:1px solid var(--line);padding-top:18px;margin-top:22px}
+.right>section:first-child{border:0;margin:0;padding:0}
+form{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-bottom:14px}
+label{flex:1 1 200px;color:var(--soft)}label>*{display:block;width:100%;color:var(--ink);margin-top:4px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th{font-weight:400;color:var(--soft);text-align:left}
+td,th{padding:7px 8px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}
+td:nth-child(n+3),th:nth-child(n+3){text-align:right;padding-right:0;padding-left:8px;white-space:nowrap}
+td small{display:block;color:var(--soft);font-size:14px}
+dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 18px;margin:0}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
+@media(max-width:480px){table{font-size:15px}td,th{padding-right:4px}td:nth-child(n+3),th:nth-child(n+3){padding-left:4px}td small{font-size:13px}}
+#note{position:fixed;left:16px;right:16px;bottom:16px;max-width:520px;margin:auto;background:var(--ink);color:#1d2224;border-radius:6px;padding:12px 16px}
+progress{width:100%;accent-color:var(--lamp)}[hidden]{display:none!important}
+</style></head><body>
+<main>
+<div class="left">
+  <header><div><h1>FE130</h1><p id="status"><span id="lamp"></span><span id="statetext">Connecting</span></p></div>
+  <button id="power">Switch on</button></header>
+  <div class="bezel"><i></i><i></i><i></i><i></i><canvas id="tube" width="720" height="720" role="img" aria-label="What the tube shows now"></canvas></div>
+</div>
+<div class="right">
+  <section><h2>Show on the tube</h2><div id="scenes"></div></section>
+  <section id="planebox"><h2>Planes nearby</h2>
+    <form id="rangeform"><label>Outer ring
+      <select id="range"><option value="5">5 nautical miles</option><option value="10">10 nautical miles</option><option value="20">20 nautical miles</option><option value="40">40 nautical miles</option><option value="80">80 nautical miles</option></select></label></form>
+    <p id="planenote"></p>
+    <table id="planetable"><thead><tr><th>Flight</th><th>Type</th><th>Range</th><th>Bearing</th><th>Height</th></tr></thead><tbody id="planes"></tbody></table>
+  </section>
+  <section id="textbox"><h2>Your own text</h2>
+    <form id="textform"><label>Up to 4 lines of 16 characters<textarea id="text" rows="4" maxlength="64" style="font:inherit;background:var(--deep);border:1px solid var(--line);border-radius:6px;padding:8px 14px"></textarea></label><button>Show</button></form>
+  </section>
+  <section><h2>Health</h2><dl id="health"></dl></section>
+  <section><h2>Settings</h2>
+    <form id="sleepform"><label>Switch off by itself after
+      <select id="sleep"><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option><option value="480">8 hours</option></select></label></form>
+    <form id="receiverform"><label>Address of your plane receiver<input id="receiver" placeholder="for example 192.168.1.10" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="63"></label><button>Save</button></form>
+    <form id="passwordform"><label>New password<input id="password" type="password" autocomplete="new-password" minlength="8" maxlength="32"></label><button>Change</button></form>
+  </section>
+  <section><h2>Update the firmware</h2>
+    <p>The display switches off during an update. Keep the box powered until it is back.</p>
+    <form id="updateform"><label>Part<select id="chip"><option value="stm">Display processor (STM32)</option><option value="esp">WiFi processor (ESP-01)</option></select></label>
+    <label>File<input id="file" type="file" accept=".bin,.gz"></label><button>Install</button></form>
+    <progress id="progress" max="1" value="0" hidden></progress>
+  </section>
+</div>
+</main>
+<div id="note" role="status" hidden></div>
+<!--SIM-->
+<script>
+{
+const $ = id => document.getElementById(id);
+const SCENES = ['Clock', 'Digital clock', 'Radar warning demo', 'Temperature and pressure', 'Your own text', 'Planes nearby'];
+const FAULTS = ['', 'the supplies did not start', 'a supply dropped out', 'the box got too warm'];
+
+// The simulator puts its own version in window.sim
+const api = window.sim || {
+  async state() {
+    const r = await fetch('/api/state');
+    if (!r.ok) throw Error(r.status == 401 ? 'Log in again' : 'The box gave an error');
+    return r.json();
+  },
+  async set(values) {
+    const r = await fetch('/api/set', {method: 'POST', headers: {'X-FEI30': '1'}, body: new URLSearchParams(values)});
+    if (!r.ok) throw Error(await r.text());
+  },
+  update(chip, file, crc, progress) {
+    return new Promise((ok, fail) => {
+      const x = new XMLHttpRequest(), form = new FormData();
+      form.append('file', file);
+      x.open('POST', `/update?chip=${chip}&size=${file.size}&crc=${crc}`);
+      x.setRequestHeader('X-FEI30', '1');
+      x.upload.onprogress = e => progress(e.loaded / e.total);
+      x.onload = () => x.status == 200 ? ok() : fail(Error(x.responseText));
+      x.onerror = () => fail(Error('The connection was lost'));
+      x.send(form);
+    });
+  }
+};
+
+// ---- The tube ----
+// The character ROM of the display: 8 bytes per character, one per row, bit 7 on the left. Read from the
+// picture in docs/reference (philpem.me.uk). Videos of the tube give the sizes: a character is about
+// 1.2 x 1.8 units per dot, its position is the top right corner, and the glass has a radius of about 125.
+const ROM = Uint8Array.from(atob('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'), c => c.charCodeAt(0));
+const g = $('tube').getContext('2d');
+
+function drawTube(codes) {
+  const S = 720, u = S / 250, dx = u * 1.2, dy = u * 1.8;
+  g.fillStyle = '#06130b';
+  g.fillRect(0, 0, S, S);
+  g.strokeStyle = '#7dffa0';
+  g.lineWidth = u * 1.15;
+  g.lineCap = 'round';
+  g.shadowColor = '#2fe06a';
+  g.shadowBlur = 9;
+  g.beginPath();
+  for (let i = 0; i + 2 < codes.length; i += 3) {
+    const X = S / 2 + (codes[i + 1] << 24 >> 24) * u, Y = S / 2 - (codes[i + 2] << 24 >> 24) * u;
+    for (let row = 0; row < 8; row++) {
+      const bits = ROM[codes[i] * 8 + row], y = Y + row * dy;
+      for (let a = 0; a < 8; a++) if (bits & 128 >> a) {     // neighbouring dots are one line
+        let b = a;
+        while (b < 7 && bits & 64 >> b) b++;
+        g.moveTo(X + (a - 7) * dx, y);
+        g.lineTo(X + (b - 7) * dx + .01, y);
+        a = b;
+      }
+    }
+  }
+  g.stroke();
+  g.shadowBlur = 0;
+}
+
+// ---- The page ----
+let last = null, noteTimer;
+const dirty = new Set();
+
+function note(text) {
+  $('note').textContent = text;
+  $('note').hidden = false;
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(() => $('note').hidden = true, 5000);
+}
+
+async function set(values, done) {
+  try { await api.set(values); if (done) note(done); await refresh(); }
+  catch (e) { note(e.message); }
+}
+
+function fill(id, value) {            // don't overwrite what somebody is typing
+  if (!dirty.has(id) && document.activeElement != $(id)) {
+    const e = $(id);
+    if (e.tagName == 'SELECT' && ![...e.options].some(o => o.value == value)) e.add(new Option(value, value));
+    e.value = value;
+  }
+}
+
+function row(cells) {
+  const tr = document.createElement('tr');
+  for (const [text, small] of cells) {
+    const td = tr.insertCell();
+    td.textContent = text;
+    if (small) td.append(Object.assign(document.createElement('small'), {textContent: small}));
+  }
+  return tr;
+}
+
+function duration(s) { return s < 90 ? s + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' days'; }
+
+function show(s) {
+  last = s;
+  const on = s.state == 1 || s.state == 2;
+  $('lamp').className = !s.alive || s.state == 3 ? 'bad' : on ? 'on' : '';
+  $('statetext').textContent = !s.alive ? 'The display processor does not answer'
+    : s.state == 3 ? 'Off: ' + (FAULTS[s.fault] || 'fault')
+    : s.state == 1 ? 'Starting' : !on ? 'Off' : s.left ? `On, off in ${duration(s.left * 60)}` : 'On';
+  $('power').textContent = on ? 'Switch off' : 'Switch on';
+  $('power').disabled = !s.alive;
+  [...$('scenes').children].forEach((b, i) => b.setAttribute('aria-pressed', i == s.scene));
+  $('textbox').hidden = s.scene != 4;
+  $('planebox').hidden = s.scene != 5;
+  fill('range', s.range);
+  fill('sleep', s.sleep);
+  fill('text', s.text.replaceAll('|', '\n'));
+  fill('receiver', s.receiver);
+
+  const list = s.planes || [];
+  $('planenote').textContent = !s.receiver ? 'Enter the address of your PiAware or dump1090 receiver under Settings.'
+    : s.planes_error ? s.planes_error + '.' : !s.planes ? 'Waiting for the receiver.'
+    : `The receiver hears ${s.planes_total} planes. ${list.length ? `These are the ${list.length} nearest inside the ring.` : 'None of them is inside the ring.'}`;
+  $('planetable').hidden = !list.length;
+  $('planes').replaceChildren(...list.map(p => row([[p.call || 'No callsign', p.airline], [p.type || '?'],
+    [p.dist.toFixed(1) + ' NM'], [String(p.bearing).padStart(3, '0') + '°'], [p.alt.toLocaleString('en') + ' ft']])));
+
+  const health = [['Display processor', s.alive ? `version ${s.stm}, running for ${duration(s.uptime)}` : 'no answer'],
+    ['Last restart', s.reset || 'unknown'], ['Last fault', FAULTS[s.fault] || 'none'],
+    ['In the box', s.temp == null ? 'no sensor' : `${s.temp.toFixed(1)} °C, ${s.press.toFixed(1)} hPa`],
+    ['Power board', s.board ? 'yes' : 'no, the display has its own supply'],
+    ['Updates over WiFi', s.loader ? 'ready' : 'display processor over USB only'],
+    ['WiFi processor', `version ${s.esp}, signal ${s.rssi} dBm, ${Math.round(s.heap / 1024)} KB free`]];
+  $('health').replaceChildren(...health.flatMap(([a, b]) => [
+    Object.assign(document.createElement('dt'), {textContent: a}), Object.assign(document.createElement('dd'), {textContent: b})]));
+
+  if (!api.live) drawTube(s.tube ? Uint8Array.from(atob(s.tube), c => c.charCodeAt(0)) : []);
+}
+
+async function refresh() {
+  try { show(await api.state()); }
+  catch (e) {
+    $('lamp').className = 'bad';
+    $('statetext').textContent = e instanceof TypeError ? 'No connection with the box' : e.message;
+  }
+}
+
+function crc32(bytes) {
+  let c = ~0;
+  for (const b of bytes) { c ^= b; for (let k = 0; k < 8; k++) c = c >>> 1 ^ (c & 1 ? 0xEDB88320 : 0); }
+  return (~c >>> 0).toString(16).padStart(8, '0');
+}
+
+$('scenes').append(...SCENES.map((name, i) => {
+  const b = Object.assign(document.createElement('button'), {textContent: name});
+  b.onclick = () => set({scene: i});
+  return b;
+}));
+$('power').onclick = () => set({on: last && (last.state == 1 || last.state == 2) ? 0 : 1});
+$('range').onchange = e => set({range: e.target.value});
+$('sleep').onchange = e => set({sleep: e.target.value}, 'Sleep timer saved');
+for (const id of ['text', 'receiver']) $(id).oninput = () => dirty.add(id);
+document.querySelectorAll('form').forEach(f => f.addEventListener('submit', e => e.preventDefault()));
+$('textform').addEventListener('submit', () => { dirty.delete('text'); set({text: $('text').value.trim().replace(/\r?\n/g, '|')}); });
+$('receiverform').addEventListener('submit', () => { dirty.delete('receiver'); set({receiver: $('receiver').value}, 'Receiver saved'); });
+$('passwordform').addEventListener('submit', async () => {
+  await set({password: $('password').value}, 'Password changed. Log in again when asked.');
+  $('password').value = '';
+});
+
+let busy = false;
+$('updateform').addEventListener('submit', async () => {
+  const file = $('file').files[0];
+  if (!file || busy) return note('Choose a file first');
+  busy = true;
+  $('progress').hidden = false;
+  $('progress').value = 0;
+  try {
+    const crc = crc32(new Uint8Array(await file.arrayBuffer()));
+    await api.update($('chip').value, file, crc, v => $('progress').value = v);
+    note('Installed. The box restarts and is back in about 15 seconds.');
+  } catch (e) { note(e.message); }
+  $('progress').hidden = true;
+  busy = false;
+});
+
+(async function poll() {
+  if (!busy && !document.hidden) await refresh();
+  setTimeout(poll, 600);
+})();
+if (api.live) api.live(drawTube);
+}
+</script>
+</body></html>

@@ -65,7 +65,7 @@ Pin constraints worth knowing before moving anything:
 
 | Peripheral | Use | Mode | IRQ priority |
 |---|---|---|---|
-| USART1 | ESP-01 link, 115200 8N1 | DMA RX with idle-line detection (`HAL_UARTEx_ReceiveToIdle_DMA`) | USART1 5, DMA1_Ch5 5 |
+| USART1 | ESP-01 link, 115200 8N1 | Circular DMA RX, read from the loop; DMA TX | USART1 5, DMA1_Ch4/5 5 |
 | USART2 | ST-LINK VCP, 115200 8N1 | DMA TX | USART2 6, DMA1_Ch7 6 |
 | I2C3 | BMP180, 100 kHz (`Timing = 0x10909CEC`) | Polled, 10 ms timeout per transfer | – |
 | RTC | Calendar | LSE, sync from ESP-01 NTP | – |
@@ -73,16 +73,23 @@ Pin constraints worth knowing before moving anything:
 ## 3. Source layout
 
 ```
-src/main.c                 init, super-loop, ESP-01 line parser, status output, clock face drawing
+src/main.c                 init, super-loop, ESP-01 line parser, status output
 src/rtc_manager.[ch]       RTC on LSE, NTP sync from ESP-01
 src/bmp180.[ch]            BMP180 temperature/pressure driver (non-blocking)
 src/display_power.[ch]     rules for switching the display supplies (no hardware access)
+shared/                    code for both chips, the tests and the simulator:
+                           scenes (pictures), link (serial protocol), adsb (plane data)
+src/update.[ch]            receives a new program (LOADER)
+src/loader.c, install.[ch] starts the program and installs an update
+src/flash_map.h            flash layout with the loader
 src/spi_bitbang_master.h   display protocol on PA10/PA11
 src/stm32l4xx_it.c         interrupt handlers
 config/                    stm32l4xx_hal_conf.h, stm32l4xx_it.h
 startup/, linker/          startup code and linker script
 extern/stm32_hal/          vendored HAL + CMSIS (see §6)
 esp01/                     ESP-01 firmware (PlatformIO)
+web/index.html             the web app; tools/embed_page.py puts it in the ESP-01 firmware
+tools/simulator/           the web app and shared/scenes.c in one HTML file
 tools/esp_bridge/          USART bridge firmware + upload script for the ESP-01
 tests/                     tests that run on the PC
 cmake/                     toolchain file, clear_pempty.cmake
@@ -120,6 +127,19 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-arm-none-eab
 
 Add `-DPOWER_BOARD=ON` for a box with the Mean Well power board. The default is `OFF`, for a display that is
 always powered: without the board there is no OK signal, and the display would never be drawn.
+
+Add `-DLOADER=ON` for STM32 updates over WiFi. The default is `OFF`: one program at the start of the flash, as
+before. With the loader the flash is divided like this (`src/flash_map.h`):
+
+| Address | Size | Use |
+|---|---|---|
+| 0x08000000 | 16 KB | Loader, only changed over USB |
+| 0x08004000 | 112 KB | Running program |
+| 0x08020000 | 112 KB | New program, until it is installed |
+| 0x0803C000 | 2 KB | Record: size and CRC-32 of the new program |
+
+The running program stores the new one, checks it, writes the record and restarts. The loader copies it, checks
+the copy and then erases the record. A power cut at any moment only means that the loader starts over.
 
 Tests on the PC, with any C/C++ compiler (Linux or WSL):
 
@@ -160,7 +180,8 @@ The loop never blocks, because the display has to be refreshed continuously. Eac
 2. Every 1000 ms: `send_status_usart2()` sends the RTC time and the latest BMP180 reading to the VCP in one
    DMA transfer.
 3. With `POWER_BOARD`: `display_update()` applies the supply rules; the rest is skipped while the display is off.
-4. Draws the clock face (hour markers and hands) through `bitbang_character()`.
+4. `scene_render()` (`shared/scenes.c`) makes a list of characters with positions, and the loop sends it with
+   `bitbang_character()`. A frame has at most 150 characters.
 
 Rule for new code: **no `HAL_Delay()` or busy-waits in the loop.** Wait with `HAL_GetTick()` and a state
 machine, the way `bmp180.c` does.
@@ -169,11 +190,10 @@ machine, the way `bmp180.c` does.
 
 ### 5.3 Interrupt context
 
-- `HAL_UARTEx_RxEventCallback` (USART1): terminates the received line, parses `{"type":"time",...}`,
-  calls `rtc_sync_from_esp()`, echoes the line to USART2 and restarts reception.
+- USART1 reception needs no interrupt work: the DMA fills a ring and the loop takes the lines out.
 - `HAL_UART_TxCpltCallback` / `HAL_UART_ErrorCallback` (USART2): clear `echo_busy` and `status_tx_busy`.
 
-USART2 has two writers (the echo from the ISR and the status line from the loop). The busy flags keep a
+USART2 has two writers (the echo of the time line and the status line, both from the loop). The busy flags keep a
 new transfer from starting while one is running. A status line is skipped, not queued, if the port is
 busy.
 
@@ -204,8 +224,19 @@ based on `BMP180_SEA_LEVEL_PA` (101325 Pa). I2C address 0x77.
 **Display** (`spi_bitbang_master.h`): `bitbang_character(ch, y, x)` sends preamble, sync byte 0x02,
 character, Y, X and postamble on PA10/PA11. Coordinates are signed 8-bit with (0,0) at the centre.
 
+The character set is in the reference PDF of the FE130 (`docs/reference/`), and `web/index.html` holds a copy. Codes
+0x20 to 0x7A are mostly ASCII, 0x90 to 0xAF are blocks and bars, and 0xE0 to 0xEF include card suits. Measured from
+videos and photos of the test screen: one dot is about 1.2 units wide and 1.8 high, so a character is about 10 x 14
+units. The position of a character is its top right corner: the beam starts there, writes eight lines in a zigzag and
+returns to (0,0). `put()` in `shared/scenes.c` corrects for this. The glass has a radius of about 125 units.
+
 **ESP-01 link**: the ESP-01 sends a JSON time line every 10 s by default. The protocol and commands are in
 `docs/esp01-protocol.md`.
+
+**Planes** (`esp01/src/planes.cpp`, `shared/adsb.c`): every 3 s, while the planes are on the tube or the app is
+open, the ESP-01 reads `aircraft.json` from the receiver. That file is larger than its memory, so it goes through
+a parser character by character and only the 12 nearest planes are kept. The type is looked up in
+the database files next to the receiver's web page (`/db/<prefix>.json`), one plane at a time.
 
 ### 5.5 Formatting output
 
@@ -291,6 +322,8 @@ esptool loses bytes on the ST-LINK VCP; `tools/esp_bridge/flash_esp01.py` works 
 
 | Date | Change |
 |---|---|
+| 2026-12-25 | Scenes, planes from an ADS-B receiver, updates over WiFi (`LOADER`), switch-off above 60 °C (`POWER_BOARD`) |
+| 2026-12-25 | ESP-01 3.0: web app with login, plane data, firmware updates |
 | 2026-12-25 | Watchdog, restart on errors, display supply control (`POWER_BOARD`), clock hands show local time, RTC survives a reset |
 | 2026-12-25 | ESP-01 2.1: no built-in WiFi login, setup page, retries in the background, time zone |
 | 2026-10-03 | BMP180 (HW-706 breakout) on I2C3, readings in the 1 Hz VCP status line; I2C HAL v1.13.6 vendored |

@@ -15,6 +15,10 @@ set(LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/linker/STM32L432KCUx_FLASH.ld CACH
 # OFF for a display that is always powered; there is no OK signal then.
 option(POWER_BOARD "Control the display supplies through the power board" OFF)
 
+# ON: a small loader at the start of flash installs updates that the web app sends. The first
+# installation goes over USB (target flash writes both). OFF: one program, updates over USB only.
+option(LOADER "Build for updates over WiFi" OFF)
+
 if(NOT EXISTS ${STM32_HAL_ROOT})
     message(FATAL_ERROR "STM32 HAL directory not found at ${STM32_HAL_ROOT}")
 endif()
@@ -53,10 +57,16 @@ set(PROJECT_SOURCES
     src/rtc_manager.c
     src/bmp180.c
     src/display_power.c
+    shared/scenes.c
+    shared/link.c
     src/stm32l4xx_it.c
     src/system_stm32l4xx.c
     startup/startup_stm32l432xx.s
 )
+
+if(LOADER)
+    list(APPEND PROJECT_SOURCES src/update.c src/install.c src/flash_ops.c)
+endif()
 
 add_executable(${PROJECT_NAME}
     ${PROJECT_SOURCES}
@@ -67,6 +77,7 @@ target_include_directories(${PROJECT_NAME}
     PRIVATE
         config
         src
+        shared
         ${HAL_DRIVER_DIR}/Inc
         ${HAL_DRIVER_DIR}/Inc/Legacy
         ${CMSIS_DEVICE_DIR}/Include
@@ -78,6 +89,7 @@ target_compile_definitions(${PROJECT_NAME}
         USE_HAL_DRIVER
         STM32L432xx
         POWER_BOARD=$<BOOL:${POWER_BOARD}>
+        LOADER=$<BOOL:${LOADER}>
 )
 
 target_compile_options(${PROJECT_NAME}
@@ -104,6 +116,24 @@ target_link_options(${PROJECT_NAME}
         -Wl,--end-group
 )
 
+if(LOADER)
+    # Same addresses as src/flash_map.h
+    target_link_options(${PROJECT_NAME} PRIVATE
+        -Wl,--defsym=ROM_ORIGIN=0x08004000 -Wl,--defsym=ROM_LENGTH=112K)
+
+    add_executable(loader
+        src/loader.c src/install.c src/flash_ops.c shared/link.c startup/startup_stm32l432xx.s)
+    target_include_directories(loader PRIVATE src shared ${CMSIS_DEVICE_DIR}/Include ${CMSIS_CORE_DIR})
+    target_compile_definitions(loader PRIVATE STM32L432xx)
+    target_compile_options(loader PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffunction-sections -fdata-sections -Wall -Wextra -Os -g3>
+        $<$<COMPILE_LANGUAGE:ASM>:-mcpu=cortex-m4 -mthumb>)
+    target_link_options(loader PRIVATE
+        -T${LINKER_SCRIPT} -Wl,--defsym=ROM_ORIGIN=0x08000000 -Wl,--defsym=ROM_LENGTH=16K
+        -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
+        --specs=nano.specs --specs=nosys.specs -Wl,--gc-sections)
+endif()
+
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -Obinary $<TARGET_FILE:${PROJECT_NAME}> $<TARGET_FILE_DIR:${PROJECT_NAME}>/${PROJECT_NAME}.bin
     COMMAND ${CMAKE_OBJCOPY} -Oihex $<TARGET_FILE:${PROJECT_NAME}> $<TARGET_FILE_DIR:${PROJECT_NAME}>/${PROJECT_NAME}.hex
@@ -129,10 +159,18 @@ else()
     message(FATAL_ERROR "Unsupported STM32_FLASH_TOOL: ${STM32_FLASH_TOOL}")
 endif()
 
+if(LOADER)
+    if(NOT STM32_FLASH_TOOL STREQUAL "STM32_Programmer_CLI")
+        message(FATAL_ERROR "LOADER needs STM32_FLASH_TOOL=STM32_Programmer_CLI")
+    endif()
+    set(_flash_command ${STM32_FLASH_TOOL} -c port=SWD -w $<TARGET_FILE:loader>
+        COMMAND ${STM32_FLASH_TOOL} -c port=SWD -w $<TARGET_FILE:${PROJECT_NAME}> -rst)
+endif()
+
 add_custom_target(flash
     COMMAND ${_flash_command}
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/clear_pempty.cmake
-    DEPENDS ${PROJECT_NAME}
+    DEPENDS ${PROJECT_NAME} $<$<BOOL:${LOADER}>:loader>
     COMMENT "Flashing target using ${STM32_FLASH_TOOL}"
     USES_TERMINAL
 )
@@ -230,7 +268,7 @@ if(PIO_EXECUTABLE AND Python3_Interpreter_FOUND)
                 --port ${ESP01_PORT} --wait ${ESP01_WAIT_SECONDS} ${ESP01_FIRMWARE}
         COMMAND ${_flash_command}
         COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/clear_pempty.cmake
-        DEPENDS esp-bridge esp01 esptool-venv ${PROJECT_NAME}
+        DEPENDS esp-bridge esp01 esptool-venv ${PROJECT_NAME} $<$<BOOL:${LOADER}>:loader>
         COMMENT "Flashing ESP-01 through the STM32 bridge, then restoring the application"
         USES_TERMINAL
     )

@@ -79,3 +79,4 @@ _deps
 # ESP-01 (PlatformIO) firmware
 esp01/.pio/
 esp01/include/secrets.h
+esp01/include/page.h

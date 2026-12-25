@@ -174,6 +174,15 @@ void DMA1_Channel5_IRQHandler(void)
 }
 
 /**
+  * @brief This function handles DMA1 channel4 global interrupt (USART1 TX).
+  */
+void DMA1_Channel4_IRQHandler(void)
+{
+  extern DMA_HandleTypeDef hdma_usart1_tx;
+  HAL_DMA_IRQHandler(&hdma_usart1_tx);
+}
+
+/**
   * @brief This function handles DMA1 channel7 global interrupt (USART2 TX).
   */
 void DMA1_Channel7_IRQHandler(void)

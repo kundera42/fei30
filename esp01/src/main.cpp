@@ -1,14 +1,15 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
 #include <EEPROM.h>
 #include <ArduinoJson.h>
 #include <time.h>
 
+#include "box.h"
 #include "local_time.h"
 
 // Configuration
-#define EEPROM_SIZE 512
+#define EEPROM_SIZE 1024
 #define SSID_ADDR 0
 #define PASS_ADDR 64
 #define MAGIC_ADDR 128
@@ -19,6 +20,8 @@
 #define TZ_SIZE 64
 #define SETUP_PASS_ADDR 364
 #define SETUP_PASS_LEN 10
+#define BOX_ADDR 384
+#define BOX_MAGIC 0x31
 
 // No WiFi names or passwords in this file or in the build: every module gets them at run time.
 
@@ -79,6 +82,7 @@ bool time_synced = false;
 Config current_config = {MODE_JSON, 10};
 
 ESP8266WebServer server(80);
+BoxSettings box;
 
 // Shown while the box is not on a network. The page has no secrets in it.
 const char SETUP_PAGE[] PROGMEM = R"html(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
@@ -205,6 +209,24 @@ void loadConfig() {
   }
 }
 
+void saveBoxSettings() {
+  EEPROM.put(BOX_ADDR, box);
+  EEPROM.commit();
+}
+
+void loadBoxSettings() {
+  static_assert(BOX_ADDR + sizeof(BoxSettings) <= EEPROM_SIZE, "settings don't fit");
+  EEPROM.get(BOX_ADDR, box);
+  box.text[TEXT_MAX] = box.receiver[sizeof(box.receiver) - 1] = box.password[sizeof(box.password) - 1] = 0;
+  if (box.magic != BOX_MAGIC || box.scene >= SCENE_COUNT) {
+    memset(&box, 0, sizeof(box));
+    box.magic = BOX_MAGIC;
+    box.range = 20;
+    box.sleep_min = 120;
+    strcpy(box.text, "FERRANTI|FE130");
+  }
+}
+
 void sendStatus(const char* status) {
   JsonDocument doc;
   doc["status"] = status;
@@ -213,6 +235,11 @@ void sendStatus(const char* status) {
 }
 
 void handleSetup() {
+  // On the home network WiFi is only set over the setup network, which has its own password
+  if (!ap_mode) {
+    server.send(403, "text/plain", "Only available on the setup network.");
+    return;
+  }
   String ssid = server.arg("ssid");
   String pass = server.arg("pass");
   String tz = server.arg("tz");
@@ -261,7 +288,7 @@ void stopAPMode() {
 /// @brief Keeps the WiFi link up. If the stored network can't be reached, opens the setup network and
 ///        keeps trying in the background, so a slow router needs no restart of the box.
 void handleNetwork() {
-  if (ap_mode) {
+  if (ap_mode || wifi_connected) {
     server.handleClient();
   }
 
@@ -272,6 +299,9 @@ void handleNetwork() {
       wifi_connected = true;
       attempting = false;
       if (ap_mode) stopAPMode();
+      server.begin();
+      MDNS.begin(setup_ssid);          // http://fei30-xxxxxx.local
+      MDNS.addService("http", "tcp", 80);
 
       JsonDocument doc;
       doc["status"] = "connected";
@@ -287,6 +317,8 @@ void handleNetwork() {
   }
 
   if (wifi_connected) {
+    server.stop();
+    MDNS.end();
     // The SDK reconnects by itself; the setup network opens if that takes too long
     wifi_connected = false;
     attempting = true;
@@ -396,175 +428,192 @@ void sendTimeData() {
   }
 }
 
-/// @brief  Incomming serial command handler
-void handleSerialCommand() 
+/// @brief A JSON command, typed by a person or sent by a program on the PC
+void handleCommand(const char* input)
 {
-  if (Serial.available()) {
-    String input = Serial.readStringUntil('\n');
-    input.trim();
+  JsonDocument doc;
+  DeserializationError error = deserializeJson(doc, input);
 
-    if (input.length() == 0) return;
+  if (error) {
+    JsonDocument resp;
+    resp["error"] = "invalid_json";
+    resp["message"] = error.c_str();
+    serializeJson(resp, Serial);
+    Serial.println();
+    return;
+  }
 
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, input);
+  const char* cmd = doc["cmd"];
 
-    if (error) {
+  if (cmd == nullptr) {
+    JsonDocument resp;
+    resp["error"] = "missing_cmd";
+    serializeJson(resp, Serial);
+    Serial.println();
+    return;
+  }
+
+  if (strcmp(cmd, "set_wifi") == 0) {
+    const char* ssid = doc["ssid"];
+    const char* pass = doc["pass"];
+
+    if (ssid && pass && !validCredentials(ssid, pass)) {
       JsonDocument resp;
-      resp["error"] = "invalid_json";
-      resp["message"] = error.c_str();
+      resp["error"] = "invalid_ssid_or_pass";
       serializeJson(resp, Serial);
       Serial.println();
-      return;
-    }
+    } else if (ssid && pass) {
+      saveWiFiCredentials(String(ssid), String(pass));
 
-    const char* cmd = doc["cmd"];
-
-    if (cmd == nullptr) {
       JsonDocument resp;
-      resp["error"] = "missing_cmd";
+      resp["status"] = "credentials_saved";
+      resp["action"] = "rebooting";
       serializeJson(resp, Serial);
       Serial.println();
-      return;
-    }
 
-    if (strcmp(cmd, "set_wifi") == 0) {
-      const char* ssid = doc["ssid"];
-      const char* pass = doc["pass"];
-
-      if (ssid && pass && !validCredentials(ssid, pass)) {
-        JsonDocument resp;
-        resp["error"] = "invalid_ssid_or_pass";
-        serializeJson(resp, Serial);
-        Serial.println();
-      } else if (ssid && pass) {
-        saveWiFiCredentials(String(ssid), String(pass));
-
-        JsonDocument resp;
-        resp["status"] = "credentials_saved";
-        resp["action"] = "rebooting";
-        serializeJson(resp, Serial);
-        Serial.println();
-
-        delay(1000);
-        ESP.restart();
-      } else {
-        JsonDocument resp;
-        resp["error"] = "missing_ssid_or_pass";
-        serializeJson(resp, Serial);
-        Serial.println();
-      }
-    }
-    else if (strcmp(cmd, "set_tz") == 0) {
-      const char* tz = doc["tz"];
-      JsonDocument resp;
-      if (tz && validTimeZone(tz)) {
-        saveTimeZone(tz);
-        setTZ(time_zone.c_str());
-        resp["status"] = "tz_updated";
-        resp["tz"] = time_zone;
-      } else {
-        resp["error"] = "invalid_tz";
-      }
-      serializeJson(resp, Serial);
-      Serial.println();
-    }
-    else if (strcmp(cmd, "get_time") == 0) {
-      sendTimeData();
-    }
-    else if (strcmp(cmd, "get_status") == 0) {
-      JsonDocument resp;
-      resp["wifi_connected"] = wifi_connected;
-      resp["ap_mode"] = ap_mode;
-      resp["time_synced"] = time_synced;
-      if (wifi_connected) {
-        resp["ip"] = WiFi.localIP().toString();
-        resp["rssi"] = WiFi.RSSI();
-      }
-      serializeJson(resp, Serial);
-      Serial.println();
-    }
-    else if (strcmp(cmd, "restart") == 0) {
-      JsonDocument resp;
-      resp["status"] = "restarting";
-      serializeJson(resp, Serial);
-      Serial.println();
-      delay(500);
+      delay(1000);
       ESP.restart();
-    }
-    else if (strcmp(cmd, "set_mode") == 0) {
-      const char* mode_str = doc["mode"];
-      if (mode_str) {
-        uint8_t mode = MODE_JSON;
-        if (strcmp(mode_str, "json") == 0) {
-          mode = MODE_JSON;
-        } else if (strcmp(mode_str, "binary") == 0) {
-          mode = MODE_BINARY;
-        } else if (strcmp(mode_str, "both") == 0) {
-          mode = MODE_BOTH;
-        } else {
-          JsonDocument resp;
-          resp["error"] = "invalid_mode";
-          resp["valid_modes"] = "json, binary, both";
-          serializeJson(resp, Serial);
-          Serial.println();
-          return;
-        }
-
-        current_config.tx_mode = mode;
-        saveConfig();
-
-        JsonDocument resp;
-        resp["status"] = "mode_updated";
-        resp["mode"] = mode_str;
-        serializeJson(resp, Serial);
-        Serial.println();
-      } else {
-        JsonDocument resp;
-        resp["error"] = "missing_mode";
-        serializeJson(resp, Serial);
-        Serial.println();
-      }
-    }
-    else if (strcmp(cmd, "set_interval") == 0) {
-      int interval = doc["interval"];
-      if (interval > 0 && interval <= 3600) {
-        current_config.sync_interval = interval;
-        saveConfig();
-
-        JsonDocument resp;
-        resp["status"] = "interval_updated";
-        resp["interval"] = interval;
-        serializeJson(resp, Serial);
-        Serial.println();
-      } else {
-        JsonDocument resp;
-        resp["error"] = "invalid_interval";
-        resp["message"] = "Interval must be 1-3600 seconds";
-        serializeJson(resp, Serial);
-        Serial.println();
-      }
-    }
-    else if (strcmp(cmd, "get_config") == 0) {
+    } else {
       JsonDocument resp;
-      resp["tx_mode"] = current_config.tx_mode;
-      resp["tx_mode_name"] = (current_config.tx_mode == MODE_JSON) ? "json" :
-                             (current_config.tx_mode == MODE_BINARY) ? "binary" : "both";
-      resp["sync_interval"] = current_config.sync_interval;
+      resp["error"] = "missing_ssid_or_pass";
+      serializeJson(resp, Serial);
+      Serial.println();
+    }
+  }
+  else if (strcmp(cmd, "set_tz") == 0) {
+    const char* tz = doc["tz"];
+    JsonDocument resp;
+    if (tz && validTimeZone(tz)) {
+      saveTimeZone(tz);
+      setTZ(time_zone.c_str());
+      resp["status"] = "tz_updated";
       resp["tz"] = time_zone;
+    } else {
+      resp["error"] = "invalid_tz";
+    }
+    serializeJson(resp, Serial);
+    Serial.println();
+  }
+  else if (strcmp(cmd, "get_time") == 0) {
+    sendTimeData();
+  }
+  else if (strcmp(cmd, "get_status") == 0) {
+    JsonDocument resp;
+    resp["wifi_connected"] = wifi_connected;
+    resp["ap_mode"] = ap_mode;
+    resp["time_synced"] = time_synced;
+    if (wifi_connected) {
+      resp["ip"] = WiFi.localIP().toString();
+      resp["rssi"] = WiFi.RSSI();
+    }
+    serializeJson(resp, Serial);
+    Serial.println();
+  }
+  else if (strcmp(cmd, "restart") == 0) {
+    JsonDocument resp;
+    resp["status"] = "restarting";
+    serializeJson(resp, Serial);
+    Serial.println();
+    delay(500);
+    ESP.restart();
+  }
+  else if (strcmp(cmd, "set_mode") == 0) {
+    const char* mode_str = doc["mode"];
+    if (mode_str) {
+      uint8_t mode = MODE_JSON;
+      if (strcmp(mode_str, "json") == 0) {
+        mode = MODE_JSON;
+      } else if (strcmp(mode_str, "binary") == 0) {
+        mode = MODE_BINARY;
+      } else if (strcmp(mode_str, "both") == 0) {
+        mode = MODE_BOTH;
+      } else {
+        JsonDocument resp;
+        resp["error"] = "invalid_mode";
+        resp["valid_modes"] = "json, binary, both";
+        serializeJson(resp, Serial);
+        Serial.println();
+        return;
+      }
+
+      current_config.tx_mode = mode;
+      saveConfig();
+
+      JsonDocument resp;
+      resp["status"] = "mode_updated";
+      resp["mode"] = mode_str;
+      serializeJson(resp, Serial);
+      Serial.println();
+    } else {
+      JsonDocument resp;
+      resp["error"] = "missing_mode";
       serializeJson(resp, Serial);
       Serial.println();
     }
-    else {
+  }
+  else if (strcmp(cmd, "set_interval") == 0) {
+    int interval = doc["interval"];
+    if (interval > 0 && interval <= 3600) {
+      current_config.sync_interval = interval;
+      saveConfig();
+
       JsonDocument resp;
-      resp["error"] = "unknown_command";
-      resp["cmd"] = cmd;
+      resp["status"] = "interval_updated";
+      resp["interval"] = interval;
       serializeJson(resp, Serial);
       Serial.println();
+    } else {
+      JsonDocument resp;
+      resp["error"] = "invalid_interval";
+      resp["message"] = "Interval must be 1-3600 seconds";
+      serializeJson(resp, Serial);
+      Serial.println();
+    }
+  }
+  else if (strcmp(cmd, "get_config") == 0) {
+    JsonDocument resp;
+    resp["tx_mode"] = current_config.tx_mode;
+    resp["tx_mode_name"] = (current_config.tx_mode == MODE_JSON) ? "json" :
+                           (current_config.tx_mode == MODE_BINARY) ? "binary" : "both";
+    resp["sync_interval"] = current_config.sync_interval;
+    resp["tz"] = time_zone;
+    serializeJson(resp, Serial);
+    Serial.println();
+  }
+  else {
+    JsonDocument resp;
+    resp["error"] = "unknown_command";
+    resp["cmd"] = cmd;
+    serializeJson(resp, Serial);
+    Serial.println();
+  }
+}
+
+/// @brief Collect the characters from the serial port into lines, without waiting for them
+void serialLoop() {
+  static char line[700];      // a picture of the tube is the longest
+  static size_t len = 0;
+  static bool bad = false;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      line[len] = 0;
+      if (len && !bad) {
+        if (line[0] == '$') stmLine(line);
+        else if (line[0] == '{') handleCommand(line);
+      }
+      len = 0;
+      bad = false;
+    } else if (len >= sizeof(line) - 1) {
+      bad = true;
+    } else {
+      line[len++] = c;
     }
   }
 }
 
 void setup() {
+  Serial.setRxBufferSize(1024);
   Serial.begin(UART_BAUD);
   delay(100);
 
@@ -575,7 +624,7 @@ void setup() {
 
   JsonDocument doc;
   doc["status"] = "boot";
-  doc["version"] = "2.1";
+  doc["version"] = FW_VERSION;
   doc["tx_mode"] = (current_config.tx_mode == MODE_JSON) ? "json" :
                    (current_config.tx_mode == MODE_BINARY) ? "binary" : "both";
   doc["sync_interval"] = current_config.sync_interval;
@@ -586,8 +635,17 @@ void setup() {
   loadTimeZone();
   setTZ(time_zone.c_str());
   loadSetupNetwork();
+  loadBoxSettings();
 
-  server.on("/", HTTP_GET, []() { server.send_P(200, PSTR("text/html"), SETUP_PAGE); });
+  server.on("/", HTTP_GET, []() {
+    if (ap_mode) {
+      server.send_P(200, PSTR("text/html"), SETUP_PAGE);
+    } else {
+      server.sendHeader("Location", "/app");
+      server.send(302);
+    }
+  });
+  webBegin();
   server.on("/setup", HTTP_POST, handleSetup);
 
   wifi_configured = loadWiFiCredentials();
@@ -601,8 +659,11 @@ void setup() {
 }
 
 void loop() {
-  handleSerialCommand();
+  serialLoop();
   handleNetwork();
+  if (wifi_connected) MDNS.update();
+  stmLoop();
+  planesLoop();
 
   if (!time_synced && time(nullptr) > 1700000000) {
     time_synced = true;

@@ -9,7 +9,8 @@ For firmware internals, see [SPM.md](SPM.md).
 - Keeps time in the STM32 real-time clock (32.768 kHz crystal) and corrects it from internet time (NTP)
   that the ESP-01 sends.
 - Measures temperature and air pressure once a second with a BMP180 sensor.
-- Draws a clock face on the display.
+- Shows a clock, planes nearby, temperature and pressure, your own text or a radar demo on the display.
+- Has a web app for a phone or computer on the same network (§4.3).
 - Reports time and sensor readings once a second over USB (the ST-LINK virtual COM port).
 
 ## 2. What you need
@@ -100,6 +101,42 @@ The display is off after every start. Press the front button to switch it on or 
 itself after 2 hours. A red light means that the supplies did not come up within 1 second, or dropped. The
 box does not retry; press once to clear the fault and once more to switch on.
 
+### 4.3 The web app
+
+1. Once the box is on your WiFi, open `http://fei30-xxxxxx.local` (the name of the setup network, in small
+   letters). If that name does not work on your phone, use the address from the `"status":"connected"` line on
+   the COM port, or from the device list of your router.
+2. Log in as `fei30`. The password is the one of the setup network, on the label, until you change it in the app.
+
+The app works on your home network only and uses plain HTTP. Do not open the box to the internet in your
+router. If you forget a changed password, erase the ESP-01 and set it up again (`docs/esp01-flashing.md`).
+
+Without the power board the app can't switch the supplies: "off" then only stops the drawing.
+
+**Planes nearby** needs your own ADS-B receiver on the same network: PiAware, dump1090-fa or readsb. Enter its
+IP address under Settings. For another web path, add it, for example `192.168.1.10/tar1090`. Names that end in
+`.local` do not work here. The receiver must know its own position, because range and bearing start there.
+
+- The tube shows up to 12 planes inside the outer ring, with north at the top. A dot in front of each plane
+  shows its direction of flight.
+- The plane between brackets changes every 6 seconds. Its callsign, type, airline, range in nautical miles and
+  bearing are below the radar.
+- The airline comes from the first three letters of the callsign and a list in the firmware. The type comes
+  from the database on the receiver. Either stays empty when unknown.
+
+### 4.4 Updating over WiFi
+
+Choose the part and the file under "Update the firmware" in the app:
+
+| Part | File |
+|---|---|
+| Display processor (STM32) | `build/stm32l432-blink.bin`, built with `-DLOADER=ON` |
+| WiFi processor (ESP-01) | `esp01/.pio/build/esp01_1m/firmware.bin` |
+
+The STM32 needs the loader first: configure with `-DLOADER=ON` and run `--target flash` once over USB. If the
+power fails while the loader installs an update, it starts again at the next power-up. USB flashing always
+works as a way back. If an ESP-01 update does not start, program it over USB with `--target flash-esp01`.
+
 ## 5. Reading the output
 
 Open the ST-LINK virtual COM port (COM3 on the development PC; check Device Manager under "STMicroelectronics
@@ -150,4 +187,7 @@ once the ESP-01 has sent the time; until then only the hour markers are drawn.
 | `BMP180: no sensor` | Wiring, SDA/SCL swapped, or no power to the breakout | Check §3.1; SCL is A6, SDA is D12 |
 | RTC shows `2025-01-01`, no clock hands | Board was just powered up and hasn't heard from the ESP-01 yet | Wait up to 10 s for the next ESP-01 time message |
 | RTC never updates | ESP-01 not on WiFi, or wrong credentials | Look for the setup network (§4.1); watch for `{"type":"time"...}` lines |
+| The web app says "The display processor does not answer" | The STM32 has old firmware, or its serial link is broken | Update the STM32 over USB |
+| "The receiver does not answer" | Wrong address, or the receiver is off | Open `http://<address>/skyaware` on your phone |
+| "The receiver does not share its position" | No location set in the receiver | Set the location in PiAware |
 | Altitude strongly negative | High air pressure | Expected, see §5 |
